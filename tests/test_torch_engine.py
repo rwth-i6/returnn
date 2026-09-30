@@ -738,6 +738,52 @@ def _start_epoch_train_config(tmp_dir: str, **kwargs) -> Config:
     return Config(opts)
 
 
+# must be in the global scope due to pickling
+class _PreloadPrefixTestModel(torch.nn.Module):
+    def __init__(self, **_kwargs):
+        super().__init__()
+        self.sub = torch.nn.Linear(3, 2)
+
+
+def _preload_prefix_custom_load_func(
+    *, name: str, preload_model_state: Dict[str, torch.Tensor], **_kwargs
+) -> Optional[torch.Tensor]:
+    name_in_checkpoint = {"sub.weight": "sub.w", "sub.bias": "sub.b"}.get(name)
+    return preload_model_state[name_in_checkpoint] if name_in_checkpoint else None
+
+
+def _init_preload_prefix_engine(
+    tmp_dir: str, checkpoint: Dict[str, torch.Tensor], *, preload_opts: Dict[str, Any], **kwargs
+) -> Engine:
+    torch.save(checkpoint, f"{tmp_dir}/ext.pt")
+    opts = dict(
+        task="forward",
+        device="cpu",
+        extern_data={"data": {"dim": 3}},
+        get_model=_PreloadPrefixTestModel,
+        preload_from_files={
+            "ext": {"filename": f"{tmp_dir}/ext.pt", "prefix": "sub.", "checkpoint_key": None, **preload_opts}
+        },
+    )
+    opts.update(kwargs)
+    config = Config(opts)
+    with global_config_ctx(config):
+        engine = Engine(config=config)
+        engine.init_network_from_config()
+    return engine
+
+
+def test_torch_engine_preload_prefix_custom_missing_load_func():
+    checkpoint = {"w": torch.randn(2, 3), "b": torch.randn(2)}
+    with tempfile.TemporaryDirectory(prefix="returnn_test_preload") as tmp_dir:
+        engine = _init_preload_prefix_engine(
+            tmp_dir, checkpoint, preload_opts=dict(custom_missing_load_func=_preload_prefix_custom_load_func)
+        )
+    model = engine.get_pt_model()
+    assert torch.equal(model.sub.weight, checkpoint["w"])
+    assert torch.equal(model.sub.bias, checkpoint["b"])
+
+
 def test_min_seq_len():
     from returnn.datasets.generating import DummyDataset
 
