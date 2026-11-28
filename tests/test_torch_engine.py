@@ -3825,6 +3825,39 @@ def test_torch_engine_cuda_graph_compile_train_default_warmup():
     _run_cuda_graph_train(compile_=True, warmup_steps=None)
 
 
+@unittest.skipIf(torch.__version__ < (2, 12), "the compiled step is only cached with torch >= 2.12")
+def test_torch_engine_cuda_graph_compile_inductor_disk_cache():
+    """
+    torch_cuda_graph "compile": the second compile of the same step is a hit in Inductor's on-disk cache,
+    and the training with the cached step ends with the same params.
+    The state of our Inductor codegen patches is part of the cache key: with another state, no hit.
+    """
+    # noinspection PyProtectedMember
+    from torch._dynamo.utils import counters
+    from returnn.torch.util import graph_capture
+
+    if not torch.cuda.is_available():
+        raise unittest.SkipTest("CUDA not available")
+    names = ["fxgraph_cache_miss", "fxgraph_cache_hit", "fxgraph_cache_bypass"]
+    engines = []
+    stats = [[counters["inductor"][name] for name in names]]
+    with tempfile.TemporaryDirectory(prefix="inductor-disk-cache-test-") as cache_dir:
+        with unittest.mock.patch.dict(os.environ, {"TORCHINDUCTOR_CACHE_DIR": cache_dir}):
+            for _ in range(2):
+                engines.append(_run_cuda_graph_train(compile_=True))
+                stats.append([counters["inductor"][name] for name in names])
+            with unittest.mock.patch.object(graph_capture, "_inductor_nan_asserts_patched", True):
+                _run_cuda_graph_train(compile_=True)
+                stats.append([counters["inductor"][name] for name in names])
+    (miss0, hit0, bypass0), (miss1, hit1, _), (miss2, hit2, _), (miss3, hit3, bypass3) = stats
+    assert bypass3 == bypass0, stats
+    assert miss1 > miss0 and hit1 == hit0, stats
+    assert miss2 == miss1 and hit2 > hit1, stats
+    assert miss3 > miss2 and hit3 == hit2, stats
+    for (name, p), (_, q) in zip(engines[0]._pt_model.named_parameters(), engines[1]._pt_model.named_parameters()):
+        torch.testing.assert_close(q, p, rtol=1e-4, atol=1e-5, msg=lambda m: f"{name}: {m}")
+
+
 def test_torch_engine_optimizer_step_train():
     """
     torch_optimizer_step: eager model step, the optimizer step compiled + captured separately,
