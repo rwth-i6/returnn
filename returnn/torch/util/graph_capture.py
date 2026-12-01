@@ -66,17 +66,25 @@ so the whole layout chain computes in-graph from the lens buffers
 and one graph replays across varying batch sizes and lengths.
 Details at the code: warmup/lazy state (:func:`_materialize_optimizer_state`),
 stream discipline and grad buffers (:func:`run_train_step`).
+
+Compile cache: with "compile" and torch >= 2.12, Inductor's on-disk cache stores the compiled step
+(with "variants" the program of every variant, and also the compiled step of :mod:`.optimizer_step`),
+so a later process with the same step skips the Inductor compile.
+The default cache dir is in the temp dir, which is often per job on a cluster:
+set the env var ``RETURNN_CACHE_DIR`` (or ``TORCHINDUCTOR_CACHE_DIR``) to a persistent dir
+to reuse the compiled step across jobs.
 """
 
 from __future__ import annotations
 from typing import Optional, Union, Any, Callable, Dict, List, Tuple
 from contextlib import contextmanager
 import gc
+import hashlib
 import os
 import numpy
 import torch
 
-from returnn.util.basic import CollectionReadCheckCovered, BehaviorVersion, get_fwd_compat_kwargs
+from returnn.util.basic import CollectionReadCheckCovered, BehaviorVersion, get_fwd_compat_kwargs, get_cache_dir
 from returnn.tensor import Tensor, TensorDict, Dim
 import returnn.frontend as rf
 from returnn.frontend.run_ctx import RunCtx, Loss
@@ -86,7 +94,13 @@ from .capture_lock import cuda_graph_capture
 # noinspection PyProtectedMember
 from ..data.extern_data import get_batch_dim_from_extern_data, _get_dyn_dims_from_extern_data
 
-__all__ = ["GraphCapturedTrainStep", "current_step_variant", "graph_pools_reserved", "inductor_fw_compiler"]
+__all__ = [
+    "GraphCapturedTrainStep",
+    "current_step_variant",
+    "graph_pools_reserved",
+    "inductor_fw_compiler",
+    "inductor_disk_cache_ctx",
+]
 
 _current_step_variant = None
 
@@ -435,6 +449,58 @@ def _allow_non_fake_inputs():
         yield
     finally:
         fake_tensor_mod.FakeTensorMode.__init__ = orig_init
+
+
+@contextmanager
+def inductor_disk_cache_ctx():
+    """
+    Scoped around trace+compile:
+    Inductor's on-disk caches (FX graph cache, AOT autograd cache) store and reuse the compiled step,
+    also across processes.
+    Used for the model step here and for the optimizer step in :mod:`.optimizer_step`.
+
+    - Those caches are bypassed without a shape env ("No shape env"),
+      and a static-shape trace has none: provide one via a tracing context.
+      The fake mode stays static, and all trace inputs are declared as params/buffers
+      (``num_params_buffers`` in :func:`GraphCapturedTrainStep._make_compiled_step`),
+      so no dim becomes symbolic.
+    - The cache key does not cover our patches of Inductor, which are all in this module:
+      the source of this module and the state of the codegen patches go into the key.
+    - With env ``RETURNN_CACHE_DIR``, the cache dir is located like the other RETURNN caches,
+      unless ``TORCHINDUCTOR_CACHE_DIR`` is set.
+    """
+    if torch.__version__ < (2, 12):
+        # the default mode bakes the closed-over buffers as graph constants: a cached graph would hold copies of them
+        yield
+        return
+
+    import torch.compiler.config as compiler_config
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    # noinspection PyProtectedMember
+    from torch._guards import TracingContext, tracing
+
+    # noinspection PyProtectedMember
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    # noinspection PyProtectedMember
+    from torch._inductor.codecache import default_cache_dir
+
+    if "RETURNN_CACHE_DIR" in os.environ:
+        # Inductor itself puts its default into the env at its first use
+        if os.environ.get("TORCHINDUCTOR_CACHE_DIR") in (None, default_cache_dir()):
+            os.environ["TORCHINDUCTOR_CACHE_DIR"] = f"{get_cache_dir()}/returnn_torch_inductor"
+    with open(__file__, "rb") as f:
+        module_hash = hashlib.sha256(f.read()).hexdigest()[:16]
+    patch_state = (_inductor_nan_asserts_patched, _nan_check_report_mode, tuple(_nan_dump_buffer_names))
+    orig_tag = compiler_config.cache_key_tag
+    compiler_config.cache_key_tag = f"{orig_tag}:returnn-graph-capture:{module_hash}:{patch_state}"
+    fake_mode = FakeTensorMode(shape_env=ShapeEnv(), static_shapes=True, allow_non_fake_inputs=True)
+    try:
+        with tracing(TracingContext(fake_mode)):
+            yield
+    finally:
+        compiler_config.cache_key_tag = orig_tag
 
 
 class GraphCapturedTrainStep:
@@ -1108,7 +1174,7 @@ class GraphCapturedTrainStep:
                     f.write(gm.print_readable(print_output=False))
                 return inner_backend(gm, example_inputs)
 
-            return aot_function(step_core, fw_compiler=fw_compiler)
+            return aot_function(step_core, fw_compiler=fw_compiler, num_params_buffers=len(orig_raws))
         if self._partitioned:
             # loss-only joint graph: min-cut partitions fw/bwd,
             # activation_memory_budget decides save-vs-recompute globally
@@ -1222,6 +1288,8 @@ class GraphCapturedTrainStep:
                 bw_compiler=inner_backend_,
                 partition_fn=partition_fn,
                 decompositions=select_decomp_table(),
+                # all inputs: static shapes also with the shape env of inductor_disk_cache_ctx
+                num_params_buffers=n_params + len(data_keys) + len(lens_keys) + 1,
             )
         # default mode: step_core computes the grads itself, one inference-style graph,
         # never fw/bwd-partitioned (partition_fn / activation_memory_budget do not apply;
@@ -1254,7 +1322,12 @@ class GraphCapturedTrainStep:
                     self._lens_bufs.update(saved[1])
                     self._step_t.raw_tensor = saved[2]
 
-            return aot_function(step_core_buf_inputs_v212, fw_compiler=backend)
+            return aot_function(
+                step_core_buf_inputs_v212,
+                fw_compiler=backend,
+                # all inputs: static shapes also with the shape env of inductor_disk_cache_ctx
+                num_params_buffers=n_params + len(data_keys) + len(lens_keys) + 1,
+            )
         return aot_function(step_core, fw_compiler=backend)
 
     def _compiled_call_args(self, raws: List[torch.Tensor]) -> List[torch.Tensor]:
@@ -1286,7 +1359,7 @@ class GraphCapturedTrainStep:
             torch.cuda.empty_cache()
             raws = [p.raw_tensor for p in self._rf_params]
             # the first call traces and compiles, its execution is thrown away and leaves no trace on the state
-            with self._training_state_preserved(), _allow_non_fake_inputs():
+            with self._training_state_preserved(), _allow_non_fake_inputs(), inductor_disk_cache_ctx():
                 outs = self._compiled_fn(self._compiled_call_args(raws))
                 if self._partitioned:
                     # the bwd graph compiles on the first backward
@@ -1436,7 +1509,7 @@ class GraphCapturedTrainStep:
                 _current_step_variant = variant
                 compiled_fn = self._make_compiled_step()
                 # the first call traces and compiles, its execution is thrown away and leaves no trace on the state
-                with self._training_state_preserved(), _allow_non_fake_inputs():
+                with self._training_state_preserved(), _allow_non_fake_inputs(), inductor_disk_cache_ctx():
                     outs = compiled_fn(self._compiled_call_args(raws))
                 del outs
                 torch.cuda.empty_cache()
