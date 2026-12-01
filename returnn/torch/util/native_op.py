@@ -785,6 +785,7 @@ def ctc_loss_packed(
     logits_normalize: bool = True,
     blank_index: int = -1,
     edges_bound: Optional[int] = None,
+    gather_kernels: Optional[bool] = None,
 ) -> torch.Tensor:
     """
     Packed variant of :func:`ctc_loss`:
@@ -811,8 +812,14 @@ def ctc_loss_packed(
         With a static over-allocated targets buffer (CUDA-graph regime), pass
         ``5 * targets_total_bound + 5 * batch``: the BW kernels then iterate the
         content-sized edge list instead of batch * capacity edges.
+    :param gather_kernels: use :class:`returnn.native_op.FastBaumWelchPackedGatherOp`,
+        which is faster on the GPU and gives the same loss in every run.
+        By default the config option ``torch_ctc_packed_gather_kernels``, which is off by default.
+        Its automaton of one seq must fit into the shared memory of a CUDA block, about 1100 labels;
+        a wider targets buffer takes :class:`returnn.native_op.FastBaumWelchPackedOp`.
     :return: loss, shape (batch,)
     """
+    from returnn.config import get_global_config
     from .array_ import sequence_mask_time_major
 
     assert logits.ndim == 2
@@ -833,6 +840,12 @@ def ctc_loss_packed(
     # would be a device read, a sync, and illegal under CUDA-graph capture.
     n_tgt_time = targets.shape[1]
     edge_offsets = _ctc_fsa_edge_offsets(targets_seq_lens, n_time=n_tgt_time, edges_bound=edges_bound)
+    max_seq_states = 2 * n_tgt_time + 3
+    max_seq_edges = 5 * n_tgt_time + 5
+    if gather_kernels is None:
+        gather_kernels = get_global_config(return_empty_if_none=True).bool("torch_ctc_packed_gather_kernels", False)
+    if (3 * (max_seq_states + 1) + max_seq_edges) * 4 > _FAST_BW_PACKED_GATHER_SHARED_BYTES:
+        gather_kernels = False
     loss = _FastBaumWelchScoresPackedAutogradFunc.apply(
         logits,
         logits_normalize,
@@ -842,7 +855,8 @@ def ctc_loss_packed(
         weights,
         start_end_states,
         edge_offsets,
-        2 * n_tgt_time + 3,
+        max_seq_states,
+        max_seq_edges if gather_kernels else None,
     )
     return loss
 
@@ -865,6 +879,7 @@ class _FastBaumWelchScoresPackedAutogradFunc(torch.autograd.Function):
         start_end_states: torch.Tensor,
         edge_offsets: torch.Tensor,
         max_seq_states: int,
+        max_seq_edges: Optional[int],
     ) -> torch.Tensor:
         """
         :return: full-sum loss per seq (batch,)
@@ -873,7 +888,7 @@ class _FastBaumWelchScoresPackedAutogradFunc(torch.autograd.Function):
             log_sm = torch.log_softmax(logits, dim=-1)  # (total_time,dim)
         else:
             log_sm = logits
-        fwdbwd, obs_scores = fast_baum_welch_packed(
+        opts = dict(
             am_scores=-log_sm,
             seq_starts=seq_starts,
             seq_mask=seq_mask,
@@ -883,6 +898,11 @@ class _FastBaumWelchScoresPackedAutogradFunc(torch.autograd.Function):
             edge_offsets=edge_offsets,
             max_seq_states=max_seq_states,
         )
+        ctx.fwdbwd_is_posterior = max_seq_edges is not None
+        if max_seq_edges is not None:
+            fwdbwd, obs_scores = fast_baum_welch_packed_gather(max_seq_edges=max_seq_edges, **opts)
+        else:
+            fwdbwd, obs_scores = fast_baum_welch_packed(**opts)
         loss = obs_scores[0]  # (batch,)
         # map every frame of the (possibly gapped) packed buffer to its seq, to scale grads by the
         # per-seq incoming grad. Built from seq_starts so gapped layouts work too; gap frames map
@@ -914,7 +934,7 @@ class _FastBaumWelchScoresPackedAutogradFunc(torch.autograd.Function):
         else:
             log_sm = None
             frame_seq_idx, valid_mask, fwdbwd = ctx.saved_tensors
-        bw = torch.exp(-fwdbwd)  # (total_time,dim)
+        bw = fwdbwd if ctx.fwdbwd_is_posterior else torch.exp(-fwdbwd)  # (total_time,dim)
         if ctx.grad_wrt_softmax_in:
             grad_x = torch.exp(log_sm) - bw  # (total_time,dim)
         else:
@@ -922,11 +942,26 @@ class _FastBaumWelchScoresPackedAutogradFunc(torch.autograd.Function):
         # gap frames have no valid fwdbwd -> select 0 (not multiply, to avoid nan*0 on uninit frames)
         grad_x = torch.where(valid_mask[:, None], grad_x, 0.0)
         grad_x *= grad_output[frame_seq_idx][:, None]
-        return grad_x, None, None, None, None, None, None, None, None
+        return grad_x, None, None, None, None, None, None, None, None, None
 
 
 # fast_baum_welch_packed warns once its edge scratch (one float32 score per edge and frame) passes this size
 _FAST_BW_PACKED_SCRATCH_WARN_BYTES = 4 * 2**30
+
+# shared memory of a CUDA block which every GPU has without opt-in, see FastBaumWelchPackedGatherOp
+_FAST_BW_PACKED_GATHER_SHARED_BYTES = 48 * 1024
+
+
+def _warn_fast_bw_packed_scratch(*, n_frames: int, n_edges: int, n_scores: int):
+    # static shapes only, so no device read: the scratch is sized by the bounds, not by the data
+    scratch_bytes = n_frames * n_edges * n_scores * 4
+    if scratch_bytes > _FAST_BW_PACKED_SCRATCH_WARN_BYTES:
+        warnings.warn(
+            f"fast_baum_welch_packed: the edge scratch takes {scratch_bytes / 2**30:.1f} GiB"
+            f" ({n_edges} edges x {n_frames} frames x {n_scores} float32 scores)."
+            f" This usually means a loose edges_bound, see ctc_loss_packed.",
+            stacklevel=3,
+        )
 
 
 def fast_baum_welch_packed(
@@ -956,16 +991,7 @@ def fast_baum_welch_packed(
     :param max_seq_states: the maximum state count of one seq, static (a max over the device data would be a sync)
     :return: (fwdbwd, obs_scores), fwdbwd is (total_time, dim), obs_scores is (max_time, batch), in -log space
     """
-    # static shapes only, so no device read: the scratch is sized by the bounds, not by the data
-    n_frames, n_edges = seq_mask.shape[0], edges.shape[1]
-    scratch_bytes = n_frames * n_edges * 4
-    if scratch_bytes > _FAST_BW_PACKED_SCRATCH_WARN_BYTES:
-        warnings.warn(
-            f"fast_baum_welch_packed: the edge scratch takes {scratch_bytes / 2**30:.1f} GiB"
-            f" ({n_edges} edges x {n_frames} frames, one float32 score each)."
-            f" This usually means a loose edges_bound, see ctc_loss_packed.",
-            stacklevel=2,
-        )
+    _warn_fast_bw_packed_scratch(n_frames=seq_mask.shape[0], n_edges=edges.shape[1], n_scores=1)
     op = make_fast_baum_welch_packed_op()
     float_idx = seq_mask.float()
     seq_starts = seq_starts.to(torch.int32)
@@ -986,6 +1012,61 @@ def make_fast_baum_welch_packed_op(
     :return: op
     """
     maker = OpMaker(OpDescription.from_gen_base(native_op.FastBaumWelchPackedOp), **kwargs)
+    return maker.make_op()
+
+
+def fast_baum_welch_packed_gather(
+    *,
+    am_scores: torch.Tensor,
+    seq_starts: torch.Tensor,
+    seq_mask: torch.Tensor,
+    edges: torch.Tensor,
+    weights: torch.Tensor,
+    start_end_states: torch.Tensor,
+    edge_offsets: torch.Tensor,
+    max_seq_states: int,
+    max_seq_edges: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Like :func:`fast_baum_welch_packed`, via :class:`NativeOp.FastBaumWelchPackedGatherOp`:
+    faster on the GPU, and the same obs scores in every run.
+    The automaton of one seq must fit into the shared memory of a CUDA block:
+    ``(3 * (max_seq_states + 1) + max_seq_edges) * 4`` bytes within 48 KB.
+
+    :param am_scores: (total_time, dim), in -log space. the seqs concatenated along time
+    :param seq_starts: (batch,), int32, ascending. start offset of each seq in the total_time axis
+    :param seq_mask: (max_time, batch) -> 0 or 1 (index mask, via seq lens)
+    :param edges: (4,num_edges), edges of the graph (from,to,emission_idx,sequence_idx)
+    :param weights: (num_edges,), weights of the edges
+    :param start_end_states: (2, batch), (start,end) state idx in automaton.
+        there is only one single automaton.
+    :param edge_offsets: (batch+1,), ascending, seq b owns the edges [edge_offsets[b], edge_offsets[b+1])
+    :param max_seq_states: the maximum state count of one seq, static (a max over the device data would be a sync)
+    :param max_seq_edges: the maximum edge count of one seq, static
+    :return: (posteriors, obs_scores), posteriors is (total_time, dim), not in -log space,
+        obs_scores is (max_time, batch), in -log space
+    """
+    _warn_fast_bw_packed_scratch(n_frames=seq_mask.shape[0], n_edges=edges.shape[1], n_scores=2)
+    op = make_fast_baum_welch_packed_gather_op()
+    float_idx = seq_mask.float()
+    seq_starts = seq_starts.to(torch.int32)
+    edge_offsets = edge_offsets.to(torch.int32)
+    posteriors, obs_scores = op(
+        am_scores, edges, weights, start_end_states, float_idx, seq_starts, edge_offsets, max_seq_states, max_seq_edges
+    )
+    return posteriors, obs_scores
+
+
+def make_fast_baum_welch_packed_gather_op(
+    **kwargs,
+) -> Callable[
+    [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int],
+    Tuple[torch.Tensor, torch.Tensor],
+]:
+    """
+    :return: op
+    """
+    maker = OpMaker(OpDescription.from_gen_base(native_op.FastBaumWelchPackedGatherOp), **kwargs)
     return maker.make_op()
 
 

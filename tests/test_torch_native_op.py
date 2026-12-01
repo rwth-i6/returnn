@@ -700,6 +700,123 @@ def test_ctc_loss_packed_states_in_global_memory_cuda():
     torch.testing.assert_close(res[1][1], res[0][1], rtol=1e-4, atol=1e-4)
 
 
+def test_ctc_loss_packed_gather_kernels():
+    """
+    :func:`ctc_loss_packed` with ``gather_kernels`` (:class:`returnn.native_op.FastBaumWelchPackedGatherOp`)
+    against the same loss without, and both against the PyTorch CTC loss in float64 per sequence:
+    empty targets, one-frame sequences, sequences without any alignment (loss 0 from both ops),
+    gaps and leading and trailing rows in the packed buffer, empty sequences at the end, loose static bounds,
+    repeated labels, more edges per sequence than a CUDA block has threads, peaky logits.
+    The gradient is of a weighted sum of the losses, so a gradient scaled by the wrong sequence shows.
+    """
+    # (frame lens, target lens, classes, labels, logits scale, rows before each seq, trailing rows, loose bounds)
+    cases = [
+        ([9, 7, 4], [4, 3, 2], 6, 5, 3.0, [0, 0, 0], 0, False),
+        ([1, 1, 1, 3, 2, 4, 7], [0, 1, 2, 0, 3, 2, 3], 7, 6, 3.0, [0] * 7, 0, False),
+        ([8, 5, 6, 0, 0], [3, 2, 2, 0, 0], 9, 8, 3.0, [2, 1, 2, 0, 0], 2, True),
+        ([40, 30, 25, 12], [12, 10, 8, 5], 4, 2, 3.0, [0] * 4, 0, False),
+        ([700, 500, 400, 90], [320, 150, 60, 10], 1027, 1026, 3.0, [0] * 4, 0, True),
+        ([200, 150, 90], [40, 25, 10], 50, 49, 12.0, [0] * 3, 0, False),
+    ]
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for case_idx, (lens, tgt_lens, dim, n_labels, scale, rows_before, rows_after, loose) in enumerate(cases):
+        torch.manual_seed(17 + case_idx)
+        n_batch, blank = len(lens), dim - 1
+        starts = []
+        n_rows = 0
+        for seq_len, gap in zip(lens, rows_before):
+            n_rows += gap
+            starts.append(n_rows)
+            n_rows += seq_len
+        n_rows += rows_after
+        logits = torch.randn(n_rows, dim) * scale
+        targets = torch.randint(0, n_labels, (n_batch, max(tgt_lens) + (9 if loose else 0)), dtype=torch.int32)
+        seq_weights = torch.linspace(0.5, 1.5, n_batch)
+
+        # float64 reference, per sequence. a sequence without any alignment has loss inf there
+        leaf_ref = logits.double().requires_grad_(True)
+        log_probs_ref = torch.log_softmax(leaf_ref, dim=-1)
+        loss_ref = torch.zeros(n_batch, dtype=torch.float64)
+        for b in range(n_batch):
+            if lens[b] > 0:
+                loss_ref[b] = torch.nn.functional.ctc_loss(
+                    log_probs_ref[starts[b] : starts[b] + lens[b]],
+                    targets[b, : tgt_lens[b]].long(),
+                    input_lengths=(lens[b],),
+                    target_lengths=(tgt_lens[b],),
+                    blank=blank,
+                    reduction="sum",
+                )
+        has_align = torch.isfinite(loss_ref) & (torch.tensor(lens) > 0)
+        (loss_ref[has_align] * seq_weights[has_align].double()).sum().backward()
+        loss_ref = loss_ref.detach()
+        rows_with_align = torch.zeros(n_rows, dtype=torch.bool)
+        for b in range(n_batch):
+            if has_align[b]:
+                rows_with_align[starts[b] : starts[b] + lens[b]] = True
+        grad_ref = leaf_ref.grad[rows_with_align]
+
+        for dev in devices:
+            res = {}
+            for gather_kernels in (False, True, True):
+                leaf = logits.detach().to(dev).requires_grad_(True)
+                loss = ctc_loss_packed(
+                    logits=leaf,
+                    seq_starts=torch.tensor(starts, dtype=torch.int32, device=dev),
+                    logits_seq_lens=torch.tensor(lens, dtype=torch.int32, device=dev),
+                    max_seq_len=max(lens) + (11 if loose else 0),
+                    targets=targets.to(dev),
+                    targets_seq_lens=torch.tensor(tgt_lens, dtype=torch.int32, device=dev),
+                    blank_index=blank,
+                    edges_bound=5 * (sum(tgt_lens) + 13) + 5 * n_batch if loose else None,
+                    gather_kernels=gather_kernels,
+                )
+                (loss * seq_weights.to(dev)).sum().backward()
+                res.setdefault(gather_kernels, []).append((loss.detach().cpu(), leaf.grad.cpu()))
+            (loss_scatter, grad_scatter), (loss_gather, grad_gather), (loss_gather2, _) = res[False] + res[True]
+            info = f"case {case_idx} on {dev}"
+            grad_errs = []
+            for loss, grad in ((loss_scatter, grad_scatter), (loss_gather, grad_gather)):
+                assert_allclose(loss[has_align].numpy(), loss_ref[has_align].numpy(), rtol=2e-5, err_msg=info)
+                assert (loss[~has_align] == 0).all(), (info, loss)
+                assert torch.isfinite(grad).all(), info
+                grad_errs.append(float((grad[rows_with_align] - grad_ref).norm() / grad_ref.norm()))
+            assert grad_errs[1] <= max(2 * grad_errs[0], 5e-6), (info, grad_errs)
+            torch.testing.assert_close(grad_gather, grad_scatter, rtol=1e-3, atol=1e-3, msg=info)
+            assert (loss_gather2 == loss_gather).all(), (info, loss_gather, loss_gather2)
+
+
+def test_ctc_loss_packed_gather_kernels_config_option():
+    """the config option ``torch_ctc_packed_gather_kernels`` selects the op, the argument overrides it"""
+    from unittest import mock
+    from returnn.config import Config, global_config_ctx
+    from returnn.torch.util import native_op as torch_native_op
+
+    opts = dict(
+        logits=torch.randn(5, 4),
+        seq_starts=torch.tensor([0], dtype=torch.int32),
+        logits_seq_lens=torch.tensor([5], dtype=torch.int32),
+        max_seq_len=5,
+        targets=torch.tensor([[1, 2]], dtype=torch.int32),
+        targets_seq_lens=torch.tensor([2], dtype=torch.int32),
+        blank_index=3,
+    )
+    used = {}
+    for name, config, kwargs in [
+        ("default", {}, {}),
+        ("option", {"torch_ctc_packed_gather_kernels": True}, {}),
+        ("arg_off", {"torch_ctc_packed_gather_kernels": True}, {"gather_kernels": False}),
+        ("arg_on", {}, {"gather_kernels": True}),
+    ]:
+        gather_mock = mock.patch.object(
+            torch_native_op, "fast_baum_welch_packed_gather", side_effect=torch_native_op.fast_baum_welch_packed_gather
+        )
+        with global_config_ctx(Config(config)), gather_mock as gather:
+            ctc_loss_packed(**opts, **kwargs)
+        used[name] = gather.call_count
+    assert used == {"default": 0, "option": 1, "arg_off": 0, "arg_on": 1}, used
+
+
 def test_ctc_fsa_batch3_len6_c8():
     """
     This (:func:`Fsa.get_ctc_fsa_fast_bw`) is used by :func:`ctc_loss`.
