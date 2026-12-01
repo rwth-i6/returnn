@@ -22,6 +22,28 @@ and not listing legacy/deprecated parameters.
 Version History
 ---------------
 
+Behavior version 39 (2026-12-01)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+PyTorch packed CTC loss (``ctc_loss_packed``, e.g. ``rf.ctc_loss`` on packed tensors):
+it uses the native op ``FastBaumWelchPackedGatherOp``,
+where a thread owns a state,
+and sums the scores of the edges into it, in a fixed order.
+The loss is the same up to numerics,
+it is bit-equal between runs,
+and the op is faster on the GPU.
+The automaton of one seq must fit into the shared memory of a CUDA block, about 1100 labels;
+a wider targets buffer takes ``FastBaumWelchPackedOp`` as before.
+
+Before, it always used ``FastBaumWelchPackedOp``,
+where a thread owns an edge,
+and adds its score into the state with a compare-and-swap loop,
+so the loss differed between two runs on the same input.
+
+There is also the global config option ``torch_ctc_packed_gather_kernels: bool`` to override in both directions.
+
+See PR `#2089 <https://github.com/rwth-i6/returnn/pull/2089>`__.
+
 Behavior version 38 (2026-10-14)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

@@ -3853,6 +3853,19 @@ class FastBaumWelchPackedOp(NativeOpGenBase):
     c_extra_support_code = copy.copy(common_fast_bw_kernels)
     c_extra_support_code.update(
         {
+            "100_packed_seq_len": """
+      DEV_FUNC
+      unsigned packed_seq_len(float* index, unsigned index_stride, unsigned num_frames, unsigned seq) {
+        // the index is a prefix mask per sequence
+        unsigned lo = 0, hi = num_frames;
+        while (lo < hi) {
+          unsigned mid = (lo + hi) / 2;
+          if (index[mid * index_stride + seq] != 0.0) lo = mid + 1;
+          else hi = mid;
+        }
+        return lo;
+      }
+    """,
             "100_packed_seq_sync": """
       DEV_FUNC
       void packed_seq_sync() {
@@ -3887,15 +3900,7 @@ class FastBaumWelchPackedOp(NativeOpGenBase):
         unsigned edge_lo = edge_offsets[seq];
         unsigned edge_hi = edge_offsets[seq + 1];
         size_t seq_start = seq_starts[seq];
-
-        // the index is a prefix mask per sequence
-        unsigned lo = 0, hi = num_frames;
-        while (lo < hi) {
-          unsigned mid = (lo + hi) / 2;
-          if (index[mid * index_stride + seq] != 0.0) lo = mid + 1;
-          else hi = mid;
-        }
-        unsigned seq_len = lo;
+        unsigned seq_len = packed_seq_len(index, index_stride, num_frames, seq);
 
         for (unsigned pass = 0; pass < 2; pass++) {
           bool fwd = pass == 0;
@@ -4139,6 +4144,441 @@ class FastBaumWelchPackedOp(NativeOpGenBase):
     if (d_state_scratch) {
       device_free(d_state_scratch);
     }
+  """
+
+    c_bw_code = None
+
+
+class FastBaumWelchPackedGatherOp(NativeOpGenBase):
+    # noinspection PyUnresolvedReferences
+    """
+    Like :class:`FastBaumWelchPackedOp`, with a recursion which gathers instead of scatters:
+    a thread owns a state and sums the scores of the edges into it, in a fixed order,
+    where a thread of :class:`FastBaumWelchPackedOp` owns an edge and adds its score into the state
+    with a compare-and-swap loop, in the order the threads happen to run.
+    So the sums are the same in every run, and no thread waits for another one.
+
+    Three kernels.
+    The first ranks the sequences by length, so the blocks of the long sequences start first.
+    In the second, one CUDA block runs the forward or the backward recursion of one sequence:
+    it lists the edges of the sequence by their target state (forward) or source state (backward),
+    sorted by edge index per state (up to 32 edges, a longer list keeps the order the threads placed them in),
+    and keeps the states, the list offsets and the edge scores of the current frame in shared memory.
+    The third has one block per row of the packed buffer, sums the edge scores of that frame
+    and writes the posteriors.
+    The automaton of one sequence must fit the shared memory of a block,
+    ``(3 * (max_seq_states + 1) + max_seq_edges) * 4`` bytes within 48 KB (about 1100 labels of CTC).
+
+    inputs:
+      like :class:`FastBaumWelchPackedOp`, ``seq_starts`` ascending, and:
+      :param max_seq_edges: scalar, int32. the maximum edge count of one seq, it sizes the shared memory
+    outputs:
+      :param output: Baum-Welch alignment, the posteriors (not in -log space). 2d (total_time,dim), like am_scores.
+        0 where no edge of the frame has the emission, and in rows outside of every seq
+      :param sums: (max_time, batch), the frame-wise normalization sums (obs scores), in -log space
+    """
+
+    in_info = FastBaumWelchPackedOp.in_info + (
+        {
+            "name": "max_seq_edges",
+            "ndim": 0,
+            "shape": (),
+            "dtype": "int32",
+            "need_contiguous": True,
+            "gradient": "disconnected",
+            "host_memory": True,
+        },
+    )
+    out_info = FastBaumWelchPackedOp.out_info
+
+    c_extra_support_code = copy.copy(common_fast_bw_kernels)
+    c_extra_support_code.update(
+        {
+            "100_packed_seq_len": FastBaumWelchPackedOp.c_extra_support_code["100_packed_seq_len"],
+            "100_packed_seq_sync": FastBaumWelchPackedOp.c_extra_support_code["100_packed_seq_sync"],
+            "101_packed_fetch_inc": """
+      DEV_FUNC
+      unsigned packed_fetch_inc(unsigned* a) {
+      #ifdef __CUDA_ARCH__
+        return atomicAdd(a, 1u);
+      #else
+        return (*a)++;
+      #endif
+      }
+    """,
+            "102_prob_add_skip_inf": """
+      DEV_FUNC
+      float prob_add_skip_inf(float a, float b) {
+        // the value of prob_add, bit for bit, without its expf and log1pf when one side is the zero probability
+        if (a == INF_F) return isnan(b) ? INF_F : b;
+        if (b == INF_F) return isnan(a) ? INF_F : a;
+        return prob_add(a, b);
+      }
+    """,
+            "103_order_packed_seq": """
+      DEF_KERNEL
+      void order_packed_seq(unsigned num_seqs, unsigned num_frames, float* index, unsigned index_stride,
+                            unsigned* order) {
+        // Block seq ranks its sequence by length, the longest first, ties by index.
+        DEF_SHARED(unsigned, rank);
+        unsigned seq = blockIdx.x;
+        unsigned tid = threadIdx.x;
+        unsigned n_threads = blockDim.x;
+        if (tid == 0) {
+          rank[0] = 0;
+        }
+        packed_seq_sync();
+        unsigned seq_len = packed_seq_len(index, index_stride, num_frames, seq);
+        unsigned count = 0;
+        for (unsigned other = tid; other < num_seqs; other += n_threads) {
+          unsigned other_len = packed_seq_len(index, index_stride, num_frames, other);
+          if (other_len > seq_len || (other_len == seq_len && other < seq)) {
+            count++;
+          }
+        }
+        elem_atomic_add(&rank[0], count);
+        packed_seq_sync();
+        if (tid == 0) {
+          order[rank[0]] = seq;
+        }
+      }
+    """,
+            "104_fwd_bwd_packed_seq_gather": """
+      DEF_KERNEL
+      void fwd_bwd_packed_seq_gather(unsigned max_seq_states, unsigned num_edges, unsigned num_emissions,
+                                     unsigned num_seqs, unsigned num_frames, unsigned dirs_per_block,
+                                     float* index, unsigned index_stride,
+                                     unsigned* seq_starts, unsigned* edge_offsets,
+                                     unsigned* start_states, unsigned* end_states,
+                                     unsigned* from_buffer, unsigned* to_buffer, unsigned* emission_idxs,
+                                     float* weight_buffer, float* am_scores,
+                                     unsigned* order, unsigned* csr, float* edge_buffer) {
+        // Block b runs sequence order[b % num_seqs] in direction b / num_seqs (0 forward, 1 backward),
+        // or both directions one after the other (dirs_per_block 2, the CPU build).
+        // Shared memory in 4 byte words, stride = max_seq_states + 1:
+        // two state buffers (the first one counts the list fills during the setup),
+        // the list offsets per state, the edge scores of the current frame.
+        // A list slot in csr is 4 words: edge, state at the other end, emission, weight.
+        DEF_SHARED(unsigned, shared);
+        unsigned tid = threadIdx.x;
+        unsigned n_threads = blockDim.x;
+        unsigned seq = order[blockIdx.x % num_seqs];
+        unsigned stride = max_seq_states + 1;
+        float* states = reinterpret_cast<float*>(&shared[0]);
+        unsigned* fill = &shared[0];
+        unsigned* offsets = &shared[2 * stride];
+        float* vals = reinterpret_cast<float*>(&shared[3 * stride]);
+        unsigned state_lo = start_states[seq];
+        unsigned n_seq_states = end_states[seq] - state_lo + 1;
+        unsigned edge_lo = edge_offsets[seq];
+        unsigned edge_hi = edge_offsets[seq + 1];
+        size_t seq_start = seq_starts[seq];
+        unsigned seq_len = packed_seq_len(index, index_stride, num_frames, seq);
+        unsigned first_dir = blockIdx.x / num_seqs;
+
+        for (unsigned dir = first_dir; dir < first_dir + dirs_per_block; dir++) {
+          bool fwd = dir == 0;
+          unsigned* keys = fwd ? to_buffer : from_buffer;
+          unsigned* others = fwd ? from_buffer : to_buffer;
+          unsigned* slots = csr + ((size_t) dir * num_edges + edge_lo) * 4;
+          float* dir_edge_buffer = edge_buffer + (size_t) dir * num_frames * num_edges;  // 64 bit, see fill_array
+
+          // the lists: count the edges per state, offsets by a prefix sum, place the edges, sort every list
+          for (unsigned s = tid; s <= n_seq_states; s += n_threads) {
+            offsets[s] = 0;
+            fill[s] = 0;
+          }
+          packed_seq_sync();
+          for (unsigned e = edge_lo + tid; e < edge_hi; e += n_threads) {
+            // a zero-probability edge is in no list, normalize_packed_row skips it as well
+            if (!isinf(weight_buffer[e])) {
+              elem_atomic_add(&offsets[keys[e] - state_lo + 1], 1u);
+            }
+          }
+          packed_seq_sync();
+          if (tid == 0) {
+            for (unsigned s = 0; s < n_seq_states; s++) {
+              offsets[s + 1] += offsets[s];
+            }
+          }
+          packed_seq_sync();
+          for (unsigned e = edge_lo + tid; e < edge_hi; e += n_threads) {
+            if (!isinf(weight_buffer[e])) {
+              unsigned key = keys[e] - state_lo;
+              slots[(offsets[key] + packed_fetch_inc(&fill[key])) * 4] = e;
+            }
+          }
+          packed_seq_sync();
+          unsigned init_state = fwd ? 0 : end_states[seq] - state_lo;
+          for (unsigned s = tid; s < n_seq_states; s += n_threads) {
+            unsigned list_lo = offsets[s];
+            unsigned list_hi = offsets[s + 1];
+            if (list_hi - list_lo <= 32) {
+              // the order of the sum of a state must not depend on which thread placed its edge first
+              for (unsigned k = list_lo + 1; k < list_hi; k++) {
+                unsigned e = slots[k * 4];
+                unsigned j = k;
+                for (; j > list_lo && slots[(j - 1) * 4] > e; j--) {
+                  slots[j * 4] = slots[(j - 1) * 4];
+                }
+                slots[j * 4] = e;
+              }
+            }
+            for (unsigned k = list_lo; k < list_hi; k++) {
+              unsigned e = slots[k * 4];
+              slots[k * 4 + 1] = others[e] - state_lo;
+              slots[k * 4 + 2] = emission_idxs[e];
+              slots[k * 4 + 3] = (unsigned) float_as_int(weight_buffer[e]);
+            }
+            states[s] = s == init_state ? 0.0 : INF_F;
+          }
+          packed_seq_sync();
+          unsigned n_listed = offsets[n_seq_states];
+
+          for (unsigned i = 0; i < seq_len; i++) {
+            unsigned frame = fwd ? i : seq_len - 1 - i;
+            float* prev = states + (i % 2) * stride;
+            float* next = states + ((i + 1) % 2) * stride;
+            float* scores = am_scores + (seq_start + frame) * num_emissions;
+            float* edge_scores = dir_edge_buffer + (size_t) frame * num_edges;
+            for (unsigned k = tid; k < n_listed; k += n_threads) {
+              unsigned* slot = slots + k * 4;
+              float prev_val = prev[slot[1]];
+              float val = isinf(prev_val) ? INF_F : prev_val + int_as_float((int) slot[3]) + scores[slot[2]];
+              vals[k] = val;
+              // forward: the paths from the start through the edge. backward: from the end of the edge on
+              edge_scores[slot[0]] = fwd ? val : prev_val;
+            }
+            packed_seq_sync();
+            for (unsigned s = tid; s < n_seq_states; s += n_threads) {
+              float acc = INF_F;
+              for (unsigned k = offsets[s]; k < offsets[s + 1]; k++) {
+                acc = prob_add_skip_inf(acc, vals[k]);
+              }
+              next[s] = acc;
+            }
+            packed_seq_sync();
+          }
+        }
+      }
+    """,
+            "105_normalize_packed_row": """
+      DEF_KERNEL
+      void normalize_packed_row(unsigned num_edges, unsigned num_emissions, unsigned num_seqs, unsigned num_frames,
+                                float* index, unsigned index_stride,
+                                unsigned* seq_starts, unsigned* edge_offsets, unsigned* emission_idxs,
+                                float* weight_buffer, float* edge_buffer, float* sum_output, float* out) {
+        // Block row sums the edge scores of the frame in that row of the packed buffer (the obs score)
+        // and writes the posteriors of the frame to the output row.
+        DEF_SHARED(float, partial);
+        unsigned row = blockIdx.x;
+        unsigned tid = threadIdx.x;
+        unsigned n_threads = blockDim.x;
+        // the last sequence which starts at or before the row
+        unsigned lo = 0, hi = num_seqs;
+        while (lo < hi) {
+          unsigned mid = (lo + hi) / 2;
+          if (seq_starts[mid] <= row) lo = mid + 1;
+          else hi = mid;
+        }
+        if (lo == 0) {
+          return;  // before the first sequence
+        }
+        unsigned seq = lo - 1;
+        unsigned frame = row - seq_starts[seq];
+        if (frame >= packed_seq_len(index, index_stride, num_frames, seq)) {
+          return;  // in a gap or past the end
+        }
+        unsigned edge_lo = edge_offsets[seq];
+        unsigned edge_hi = edge_offsets[seq + 1];
+        float* fwd_scores = edge_buffer + (size_t) frame * num_edges;  // 64 bit, see fill_array
+        float* bwd_scores = fwd_scores + (size_t) num_frames * num_edges;
+        float frame_sum = INF_F;
+        for (unsigned e = edge_lo + tid; e < edge_hi; e += n_threads) {
+          if (isinf(weight_buffer[e])) {
+            continue;
+          }
+          float v = fwd_scores[e] + bwd_scores[e];
+          if (!isinf(v) && !isnan(v)) {
+            frame_sum = prob_add(frame_sum, v);
+          }
+        }
+        // a tree over the threads, a power of two
+        partial[tid] = frame_sum;
+        packed_seq_sync();
+        for (unsigned stride = n_threads / 2; stride > 0; stride /= 2) {
+          if (tid < stride) {
+            partial[tid] = prob_add(partial[tid], partial[tid + stride]);
+          }
+          packed_seq_sync();
+        }
+        float sum = partial[0];
+        packed_seq_sync();
+        if (tid == 0) {
+          // a frame no path reaches sums to 0, like the empty frames past the end
+          sum_output[frame * num_seqs + seq] = isinf(sum) ? 0.0 : sum;
+        }
+        if (isinf(sum)) {
+          return;
+        }
+        // Many edges of a frame have one emission (the blank for CTC, the emission of the first edge):
+        // its posterior is summed over the threads and stored once, the other emissions get atomic adds.
+        float* out_row = out + (size_t) row * num_emissions;
+        unsigned first_emission = emission_idxs[edge_lo];
+        float first_posterior = 0.0;
+        for (unsigned e = edge_lo + tid; e < edge_hi; e += n_threads) {
+          if (isinf(weight_buffer[e])) {
+            continue;
+          }
+          float v = fwd_scores[e] + bwd_scores[e];
+          if (isinf(v) || isnan(v)) {
+            continue;
+          }
+          float posterior = expf(sum - v);
+          unsigned emission = emission_idxs[e];
+          if (emission == first_emission) {
+            first_posterior += posterior;
+          }
+          else {
+            elem_atomic_add(&out_row[emission], posterior);
+          }
+        }
+        partial[tid] = first_posterior;
+        packed_seq_sync();
+        for (unsigned stride = n_threads / 2; stride > 0; stride /= 2) {
+          if (tid < stride) {
+            partial[tid] += partial[tid + stride];
+          }
+          packed_seq_sync();
+        }
+        if (tid == 0) {
+          out_row[first_emission] = partial[0];
+        }
+      }
+    """,
+        }
+    )
+
+    # language=C++
+    c_fw_code = """
+    // am_scores, edges, weights, start_end_states, index, seq_starts, edge_offsets, max_seq_states, max_seq_edges
+    //   = input_names
+    // output, sums = output_names
+    assert(n_inputs  == 9);
+    assert(n_outputs == 2);
+    Ndarray* am_scores        = inputs[0];
+    Ndarray* edges            = inputs[1];
+    Ndarray* weights          = inputs[2];
+    Ndarray* start_end_states = inputs[3];
+    Ndarray* index            = inputs[4];
+    Ndarray* seq_starts       = inputs[5];
+    Ndarray* edge_offsets     = inputs[6];
+    Ndarray* out              = *outputs[0];
+    Ndarray* sum_output       = *outputs[1];
+
+    assert_cmp(Ndarray_DIMS(am_scores)[0], ==, Ndarray_DIMS(out)[0]);
+    assert_cmp(Ndarray_DIMS(am_scores)[1], ==, Ndarray_DIMS(out)[1]);
+    assert_cmp(Ndarray_DIMS(index)[1], ==, Ndarray_DIMS(start_end_states)[1]);
+    assert_cmp(Ndarray_DIMS(index)[1], ==, Ndarray_DIMS(seq_starts)[0]);
+    assert_cmp(Ndarray_DIMS(index)[1] + 1, ==, Ndarray_DIMS(edge_offsets)[0]);
+    assert_cmp(Ndarray_DIMS(sum_output)[0], ==, Ndarray_DIMS(index)[0]);
+    assert_cmp(Ndarray_DIMS(sum_output)[1], ==, Ndarray_DIMS(index)[1]);
+
+    unsigned* d_from = reinterpret_cast<unsigned*>(Ndarray_DEV_DATA_int32(edges)
+      + 0 * Ndarray_STRIDE(edges, 0));
+    unsigned* d_to = reinterpret_cast<unsigned*>(Ndarray_DEV_DATA_int32(edges)
+      + 1 * Ndarray_STRIDE(edges, 0));
+    unsigned* d_emission_idxs = reinterpret_cast<unsigned*>(Ndarray_DEV_DATA_int32(edges)
+      + 2 * Ndarray_STRIDE(edges, 0));
+    float*    d_weights = Ndarray_DEV_DATA(weights);
+    float*    d_am_scores = Ndarray_DEV_DATA(am_scores);
+    unsigned* d_start_states = reinterpret_cast<unsigned*>(Ndarray_DEV_DATA_int32(start_end_states)
+      + 0 * Ndarray_STRIDE(start_end_states, 0));
+    unsigned* d_end_states = reinterpret_cast<unsigned*>(Ndarray_DEV_DATA_int32(start_end_states)
+      + 1 * Ndarray_STRIDE(start_end_states, 0));
+    float*    d_index             = Ndarray_DEV_DATA(index);
+    unsigned* d_seq_starts        = reinterpret_cast<unsigned*>(Ndarray_DEV_DATA_int32(seq_starts));
+    unsigned* d_edge_offsets      = reinterpret_cast<unsigned*>(Ndarray_DEV_DATA_int32(edge_offsets));
+    float*    d_out               = Ndarray_DEV_DATA(out);
+    float*    d_sum_output        = Ndarray_DEV_DATA(sum_output);
+
+    unsigned n_frames       = Ndarray_DIMS(index)[0];
+    unsigned n_seqs         = Ndarray_DIMS(index)[1];
+    unsigned n_total        = Ndarray_DIMS(am_scores)[0];
+    unsigned n_emissions    = Ndarray_DIMS(am_scores)[1];
+    unsigned max_seq_states = (unsigned) Ndarray_DEV_DATA_int32_scalar(inputs[7]);
+    unsigned max_seq_edges  = (unsigned) Ndarray_DEV_DATA_int32_scalar(inputs[8]);
+    unsigned n_edges        = Ndarray_DIMS(edges)[1];
+    unsigned index_stride   = Ndarray_STRIDE(index, 0);
+
+    assert_cmp(n_frames, >, 0);
+    assert_cmp(max_seq_states, >, 0);
+
+    // RETURNN_CUDA, NOT CUDA: the torch build UNDEFINES CUDA before this code (see FastBaumWelchOp).
+    // The CPU kernel emulation runs the threads of a block one after the other, so one thread per block there,
+    // and one block runs both directions of a sequence.
+    #ifndef RETURNN_CUDA
+    #define RETURNN_CUDA CUDA
+    #endif
+    #if RETURNN_CUDA
+    const unsigned order_block_dim = 256;
+    const unsigned seq_block_dim = 768;
+    const unsigned row_block_dim = 256;
+    const unsigned dirs_per_block = 1;
+    #else
+    const unsigned order_block_dim = 1;
+    const unsigned seq_block_dim = 1;
+    const unsigned row_block_dim = 1;
+    const unsigned dirs_per_block = 2;
+    #endif
+    size_t shared_bytes = (3 * ((size_t) max_seq_states + 1) + max_seq_edges) * sizeof(unsigned);
+    #if RETURNN_CUDA
+    // 48 KB of shared memory per block is the limit on every GPU, the opt-in above it exists only from Volta on
+    assert_cmp(shared_bytes, <=, (size_t) 48u * 1024u);
+    #endif
+
+    // the sums past the end of a seq are 0, and the output is 0 wherever no edge adds to it
+    #if !TORCH
+    const unsigned n_fill_threads = 1024u;
+    size_t n_sums = (size_t) n_frames * n_seqs;
+    unsigned n_fill_blocks = (n_sums + n_fill_threads - 1u) / n_fill_threads;
+    start_dev_kernel2(fill_array, n_fill_blocks, n_fill_threads, 0, (d_sum_output, 0.0, n_sums));
+    HANDLE_LAST_ERROR();
+    size_t n_out = (size_t) n_total * n_emissions;
+    n_fill_blocks = (n_out + n_fill_threads - 1u) / n_fill_threads;
+    start_dev_kernel2(fill_array, n_fill_blocks, n_fill_threads, 0, (d_out, 0.0, n_out));
+    HANDLE_LAST_ERROR();
+    #endif
+
+    // two scores per (frame, edge), forward and backward, 64 bit sizes and offsets (see FastBaumWelchOp).
+    // A seq writes and reads only the rows of its own frames, so it needs no fill.
+    size_t n_edge_frames = (size_t) n_edges * n_frames;
+    float* d_edge_buffer = reinterpret_cast<float*>(device_malloc(2 * n_edge_frames * sizeof(float)));
+    if(!d_edge_buffer) { HANDLE_LAST_ERROR(); abort(); }  // error should have been set in device_malloc
+    unsigned* d_csr = reinterpret_cast<unsigned*>(device_malloc(8 * (size_t) n_edges * sizeof(unsigned)));
+    if(!d_csr) { HANDLE_LAST_ERROR(); abort(); }  // error should have been set in device_malloc
+    unsigned* d_order = reinterpret_cast<unsigned*>(device_malloc(n_seqs * sizeof(unsigned)));
+    if(!d_order) { HANDLE_LAST_ERROR(); abort(); }  // error should have been set in device_malloc
+
+    start_dev_kernel2(
+      order_packed_seq, n_seqs, order_block_dim, sizeof(unsigned),
+      (n_seqs, n_frames, d_index, index_stride, d_order));
+    HANDLE_LAST_ERROR();
+    start_dev_kernel2(
+      fwd_bwd_packed_seq_gather, n_seqs * (2 / dirs_per_block), seq_block_dim, shared_bytes,
+      (max_seq_states, n_edges, n_emissions, n_seqs, n_frames, dirs_per_block, d_index, index_stride,
+       d_seq_starts, d_edge_offsets, d_start_states, d_end_states, d_from, d_to, d_emission_idxs,
+       d_weights, d_am_scores, d_order, d_csr, d_edge_buffer));
+    HANDLE_LAST_ERROR();
+    start_dev_kernel2(
+      normalize_packed_row, n_total, row_block_dim, row_block_dim * sizeof(float),
+      (n_edges, n_emissions, n_seqs, n_frames, d_index, index_stride, d_seq_starts, d_edge_offsets,
+       d_emission_idxs, d_weights, d_edge_buffer, d_sum_output, d_out));
+    HANDLE_LAST_ERROR();
+
+    device_free(d_edge_buffer);
+    device_free(d_csr);
+    device_free(d_order);
   """
 
     c_bw_code = None
