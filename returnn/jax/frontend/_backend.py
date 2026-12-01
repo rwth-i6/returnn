@@ -665,8 +665,14 @@ class JaxBackend(Backend[jax.Array]):
             assert mode == "constant", (
                 f"RF JaxBackend: pad mode {mode} not implemented with dynamic dims and handle_dynamic_dims=True"
             )
+            if isinstance(value, Tensor):
+                other = value.copy_compatible_to_dims_raw(out.dims).astype(out.raw_tensor.dtype)
+            else:
+                other = jnp.asarray(0 if value is None else value, dtype=out.raw_tensor.dtype)
             for out_dim, middle, (left, right) in zip(out_dims, axes, padding):
                 if not (middle.need_masking() or (isinstance(left, Dim) and left.need_masking())):
+                    continue
+                if not (isinstance(right, (Dim, Tensor)) or (isinstance(right, int) and right > 0)):
                     continue
                 if isinstance(left, Dim):
                     left = left.get_size_tensor(device=out.device)
@@ -678,7 +684,7 @@ class JaxBackend(Backend[jax.Array]):
                 out.raw_tensor = jnp.where(
                     mask.copy_compatible_to_dims_raw(out.dims),
                     out.raw_tensor,
-                    jnp.asarray(value_ or 0, dtype=out.raw_tensor.dtype),
+                    other,
                 )
         return out
 

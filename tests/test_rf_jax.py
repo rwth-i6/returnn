@@ -599,6 +599,72 @@ def test_gather_scatter_pad_vs_torch():
         numpy.testing.assert_allclose(got_raw, ref_raw, rtol=1e-6, atol=1e-6, err_msg=f"op {key} differs")
 
 
+def test_pad_dynamic_tensor_value_vs_torch():
+    """
+    rf.pad with handle_dynamic_dims=True and Tensor fill values (both non-scalar
+    values as used by rf.cum_concat_step and scalar Tensor values under jax.jit).
+    """
+    import torch
+
+    batch, feat = Dim(3, name="batch"), Dim(4, name="feat")
+    seq_lens = numpy.array([5, 2, 4], dtype="int32")
+    rnd = numpy.random.RandomState(41)
+    x_np = rnd.normal(size=(3, 5, 4)).astype("float32")
+    val_bf_np = rnd.normal(size=(3, 4)).astype("float32")
+    val_b_np = rnd.normal(size=(3,)).astype("float32")
+
+    def _run(make):
+        lens = make("lens", seq_lens, [batch])
+        time_dim = Dim(lens, name="time")
+        x = make("x", x_np, [batch, time_dim, feat])
+        val_bf = make("val_bf", val_bf_np, [batch, feat])
+        val_b = make("val_b", val_b_np, [batch])
+        val_scalar = make("val_s", numpy.array(3.5, dtype="float32"), [])
+        return {
+            "right_bf": rf.pad(x, axes=[time_dim], padding=[(0, 1)], value=val_bf, handle_dynamic_dims=True),
+            "right_b": rf.pad(x, axes=[time_dim], padding=[(0, 1)], value=val_b, handle_dynamic_dims=True),
+            "both_bf": rf.pad(x, axes=[time_dim], padding=[(2, 1)], value=val_bf, handle_dynamic_dims=True),
+            "cum_concat": rf.cum_concat_step(val_bf, prev_accum=x, axis=time_dim),
+            "right_scalar": rf.pad(x, axes=[time_dim], padding=[(0, 1)], value=val_scalar, handle_dynamic_dims=True),
+        }
+
+    def _raw_torch(name, arr, dims):
+        return Tensor(name, dims=dims, dtype=arr.dtype.name, raw_tensor=torch.from_numpy(arr))
+
+    def _ordered(res):
+        out, out_dim = res
+        if isinstance(out_dim, (list, tuple)):
+            (out_dim,) = out_dim
+        return out.copy_compatible_to_dims_raw((batch, out_dim, feat))
+
+    _no_tf32_torch()
+    rf.select_backend_torch()
+    ref = {k: _ordered(v).detach().cpu().numpy() for k, v in _run(_raw_torch).items()}
+
+    _rf_jax()
+    got = {k: numpy.asarray(_ordered(v)) for k, v in _run(_make).items()}
+
+    for key in sorted(ref):
+        numpy.testing.assert_allclose(got[key], ref[key], rtol=1e-6, atol=1e-6, err_msg=f"pad {key} differs")
+
+    # Scalar Tensor fill value must also trace cleanly under jax.jit (no bool conversion on a tracer).
+    def _jit_pad(raw_x, raw_lens, raw_val):
+        lens = Tensor("lens", dims=[batch], dtype="int32", raw_tensor=raw_lens)
+        t = Dim(lens, name="time")
+        t.capacity = 5
+        out_t = t + 1
+        out_t.capacity = 6
+        x = Tensor("x", dims=[batch, t, feat], dtype="float32", raw_tensor=raw_x)
+        v = Tensor("v", dims=[], dtype="float32", raw_tensor=raw_val)
+        out, _ = rf.pad(x, axes=[t], padding=[(0, 1)], out_dims=[out_t], value=v, handle_dynamic_dims=True)
+        return out.raw_tensor
+
+    jit_out = numpy.asarray(
+        jax.jit(_jit_pad)(jnp.asarray(x_np), jnp.asarray(seq_lens), jnp.asarray(3.5, dtype=jnp.float32))
+    )
+    numpy.testing.assert_allclose(jit_out, ref["right_scalar"], rtol=1e-6, atol=1e-6)
+
+
 def test_masked_select_vs_torch():
     """
     masked_select, and rf.pack_padded on top of it, which the real train step uses
