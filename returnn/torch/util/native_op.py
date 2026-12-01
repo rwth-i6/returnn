@@ -820,8 +820,6 @@ def ctc_loss_packed(
         a wider targets buffer takes :class:`returnn.native_op.FastBaumWelchPackedOp`.
     :return: loss, shape (batch,)
     """
-    from returnn.config import get_global_config
-    from returnn.util.basic import BehaviorVersion
     from .array_ import sequence_mask_time_major
 
     assert logits.ndim == 2
@@ -844,11 +842,10 @@ def ctc_loss_packed(
     edge_offsets = _ctc_fsa_edge_offsets(targets_seq_lens, n_time=n_tgt_time, edges_bound=edges_bound)
     max_seq_states = 2 * n_tgt_time + 3
     max_seq_edges = 5 * n_tgt_time + 5
+    gather_op = native_op.FastBaumWelchPackedGatherOp
     if gather_kernels is None:
-        gather_kernels = get_global_config(return_empty_if_none=True).bool("torch_ctc_packed_gather_kernels", None)
-    if gather_kernels is None:
-        gather_kernels = BehaviorVersion.get() >= 39
-    if (3 * (max_seq_states + 1) + max_seq_edges) * 4 > _FAST_BW_PACKED_GATHER_SHARED_BYTES:
+        gather_kernels = gather_op.enabled_by_config("torch_ctc_packed_gather_kernels")
+    if not gather_op.fits_shared_mem(max_seq_states=max_seq_states, max_seq_edges=max_seq_edges):
         gather_kernels = False
     loss = _FastBaumWelchScoresPackedAutogradFunc.apply(
         logits,
@@ -951,9 +948,6 @@ class _FastBaumWelchScoresPackedAutogradFunc(torch.autograd.Function):
 
 # fast_baum_welch_packed warns once its edge scratch (one float32 score per edge and frame) passes this size
 _FAST_BW_PACKED_SCRATCH_WARN_BYTES = 4 * 2**30
-
-# shared memory of a CUDA block which every GPU has without opt-in, see FastBaumWelchPackedGatherOp
-_FAST_BW_PACKED_GATHER_SHARED_BYTES = 48 * 1024
 
 
 def _warn_fast_bw_packed_scratch(*, n_frames: int, n_edges: int, n_scores: int):
