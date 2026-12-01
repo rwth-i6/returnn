@@ -814,12 +814,14 @@ def ctc_loss_packed(
         content-sized edge list instead of batch * capacity edges.
     :param gather_kernels: use :class:`returnn.native_op.FastBaumWelchPackedGatherOp`,
         which is faster on the GPU and gives the same loss in every run.
-        By default the config option ``torch_ctc_packed_gather_kernels``, which is off by default.
+        By default the config option ``torch_ctc_packed_gather_kernels``,
+        which is on by default with behavior version 39.
         Its automaton of one seq must fit into the shared memory of a CUDA block, about 1100 labels;
         a wider targets buffer takes :class:`returnn.native_op.FastBaumWelchPackedOp`.
     :return: loss, shape (batch,)
     """
     from returnn.config import get_global_config
+    from returnn.util.basic import BehaviorVersion
     from .array_ import sequence_mask_time_major
 
     assert logits.ndim == 2
@@ -843,8 +845,10 @@ def ctc_loss_packed(
     max_seq_states = 2 * n_tgt_time + 3
     max_seq_edges = 5 * n_tgt_time + 5
     if gather_kernels is None:
-        gather_kernels = get_global_config(return_empty_if_none=True).bool("torch_ctc_packed_gather_kernels", False)
-    if (3 * (max_seq_states + 1) + max_seq_edges) * 4 > _FAST_BW_PACKED_GATHER_SHARED_BYTES:
+        gather_kernels = get_global_config(return_empty_if_none=True).bool("torch_ctc_packed_gather_kernels", None)
+    if gather_kernels is None:
+        gather_kernels = BehaviorVersion.get() >= 39
+    if (3 *(max_seq_states + 1) + max_seq_edges) * 4 > _FAST_BW_PACKED_GATHER_SHARED_BYTES:
         gather_kernels = False
     loss = _FastBaumWelchScoresPackedAutogradFunc.apply(
         logits,

@@ -787,10 +787,11 @@ def test_ctc_loss_packed_gather_kernels():
 
 
 def test_ctc_loss_packed_gather_kernels_config_option():
-    """the config option ``torch_ctc_packed_gather_kernels`` selects the op, the argument overrides it"""
+    """behavior version 39 or the option ``torch_ctc_packed_gather_kernels`` selects the op, the argument overrides"""
     from unittest import mock
     from returnn.config import Config, global_config_ctx
     from returnn.torch.util import native_op as torch_native_op
+    from returnn.util.basic import BehaviorVersion
 
     opts = dict(
         logits=torch.randn(5, 4),
@@ -802,19 +803,29 @@ def test_ctc_loss_packed_gather_kernels_config_option():
         blank_index=3,
     )
     used = {}
-    for name, config, kwargs in [
-        ("default", {}, {}),
-        ("option", {"torch_ctc_packed_gather_kernels": True}, {}),
-        ("arg_off", {"torch_ctc_packed_gather_kernels": True}, {"gather_kernels": False}),
-        ("arg_on", {}, {"gather_kernels": True}),
-    ]:
-        gather_mock = mock.patch.object(
-            torch_native_op, "fast_baum_welch_packed_gather", side_effect=torch_native_op.fast_baum_welch_packed_gather
-        )
-        with global_config_ctx(Config(config)), gather_mock as gather:
-            ctc_loss_packed(**opts, **kwargs)
-        used[name] = gather.call_count
-    assert used == {"default": 0, "option": 1, "arg_off": 0, "arg_on": 1}, used
+    behavior_version_orig_state = BehaviorVersion._get_state()
+    try:
+        for name, version, config, kwargs in [
+            ("bhv38", 38, {}, {}),
+            ("bhv39", 39, {}, {}),
+            ("option_on", 38, {"torch_ctc_packed_gather_kernels": True}, {}),
+            ("option_off", 39, {"torch_ctc_packed_gather_kernels": False}, {}),
+            ("arg_off", 39, {"torch_ctc_packed_gather_kernels": True}, {"gather_kernels": False}),
+            ("arg_on", 38, {"torch_ctc_packed_gather_kernels": False}, {"gather_kernels": True}),
+        ]:
+            BehaviorVersion._reset()
+            BehaviorVersion.set(version)
+            gather_mock = mock.patch.object(
+                torch_native_op,
+                "fast_baum_welch_packed_gather",
+                side_effect=torch_native_op.fast_baum_welch_packed_gather,
+            )
+            with global_config_ctx(Config(config)), gather_mock as gather:
+                ctc_loss_packed(**opts, **kwargs)
+            used[name] = gather.call_count
+    finally:
+        BehaviorVersion._reset(behavior_version_orig_state)
+    assert used == {"bhv38": 0, "bhv39": 1, "option_on": 1, "option_off": 0, "arg_off": 0, "arg_on": 1}, used
 
 
 def test_ctc_fsa_batch3_len6_c8():
