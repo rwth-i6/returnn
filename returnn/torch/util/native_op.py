@@ -848,7 +848,7 @@ def ctc_loss_packed(
         gather_kernels = get_global_config(return_empty_if_none=True).bool("torch_ctc_packed_gather_kernels", None)
     if gather_kernels is None:
         gather_kernels = BehaviorVersion.get() >= 39
-    if (3 *(max_seq_states + 1) + max_seq_edges) * 4 > _FAST_BW_PACKED_GATHER_SHARED_BYTES:
+    if (3 * (max_seq_states + 1) + max_seq_edges) * 4 > _FAST_BW_PACKED_GATHER_SHARED_BYTES:
         gather_kernels = False
     loss = _FastBaumWelchScoresPackedAutogradFunc.apply(
         logits,
