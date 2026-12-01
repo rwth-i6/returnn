@@ -2067,6 +2067,8 @@ def test_ctc_loss_packed_gather_kernels():
     gives the loss and the gradient of :class:`returnn.native_op.FastBaumWelchPackedOp`,
     also with a dynamic targets width, where the op is selected in the graph.
     """
+    from unittest import mock
+
     logits_np = numpy.random.RandomState(3).randn(23, 6).astype("float32")
     targets_np = numpy.array([[1, 1, 2], [3, 0, 0], [0, 0, 0], [2, 4, 4]], dtype="int32")
     logits = tf.constant(logits_np)
@@ -2091,10 +2093,13 @@ def test_ctc_loss_packed_gather_kernels():
         "gather": _loss_and_grad(tf.constant(targets_np), True),
         "gather_dyn": _loss_and_grad(targets_dyn, True),
     }
+    # the automaton does not fit: the graph falls back to the existing op
+    with mock.patch.object(native_op.FastBaumWelchPackedGatherOp, "shared_mem_bytes_limit", 16):
+        fetches["gather_dyn_no_fit"] = _loss_and_grad(targets_dyn, True)
     res = session.run(fetches, feed_dict={targets_dyn: targets_np})
     loss_ref, grad_ref = res["scatter"]
     assert numpy.isfinite(loss_ref).all() and (grad_ref != 0).any(), res
-    for name in ("gather", "gather_dyn"):
+    for name in ("gather", "gather_dyn", "gather_dyn_no_fit"):
         loss, grad = res[name]
         assert_allclose(loss, loss_ref, rtol=1e-5, atol=1e-5, err_msg=name)
         assert_allclose(grad, grad_ref, rtol=1e-4, atol=1e-5, err_msg=name)

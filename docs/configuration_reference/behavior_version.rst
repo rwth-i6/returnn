@@ -44,7 +44,8 @@ There are also the global config options ``torch_ctc_packed_gather_kernels: bool
 ``tf_ctc_packed_gather_kernels: bool`` and ``jax_ctc_packed_gather_kernels: bool``
 to override in both directions.
 
-See PR `#2089 <https://github.com/rwth-i6/returnn/pull/2089>`__.
+See PR `#2089 <https://github.com/rwth-i6/returnn/pull/2089>`__ (PyTorch)
+and PR `#2091 <https://github.com/rwth-i6/returnn/pull/2091>`__ (TF, JAX).
 
 Behavior version 38 (2026-10-14)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
