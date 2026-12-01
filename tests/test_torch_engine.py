@@ -3825,6 +3825,19 @@ def test_torch_engine_cuda_graph_compile_train_default_warmup():
     _run_cuda_graph_train(compile_=True, warmup_steps=None)
 
 
+def _inductor_disk_cache_counters() -> Tuple[int, int, int]:
+    """
+    :return: misses, hits, bypasses of Inductor's on-disk caches (FX graph cache + AOT autograd cache) in this process
+    """
+    # noinspection PyProtectedMember
+    from torch._dynamo.utils import counters
+
+    return tuple(
+        counters["inductor"][f"fxgraph_cache_{kind}"] + counters["aot_autograd"][f"autograd_cache_{kind}"]
+        for kind in ["miss", "hit", "bypass"]
+    )
+
+
 @unittest.skipIf(torch.__version__ < (2, 12), "the compiled step is only cached with torch >= 2.12")
 def test_torch_engine_cuda_graph_compile_inductor_disk_cache():
     """
@@ -3832,23 +3845,20 @@ def test_torch_engine_cuda_graph_compile_inductor_disk_cache():
     and the training with the cached step ends with the same params.
     The state of our Inductor codegen patches is part of the cache key: with another state, no hit.
     """
-    # noinspection PyProtectedMember
-    from torch._dynamo.utils import counters
     from returnn.torch.util import graph_capture
 
     if not torch.cuda.is_available():
         raise unittest.SkipTest("CUDA not available")
-    names = ["fxgraph_cache_miss", "fxgraph_cache_hit", "fxgraph_cache_bypass"]
     engines = []
-    stats = [[counters["inductor"][name] for name in names]]
+    stats = [_inductor_disk_cache_counters()]
     with tempfile.TemporaryDirectory(prefix="inductor-disk-cache-test-") as cache_dir:
         with unittest.mock.patch.dict(os.environ, {"TORCHINDUCTOR_CACHE_DIR": cache_dir}):
             for _ in range(2):
                 engines.append(_run_cuda_graph_train(compile_=True))
-                stats.append([counters["inductor"][name] for name in names])
+                stats.append(_inductor_disk_cache_counters())
             with unittest.mock.patch.object(graph_capture, "_inductor_nan_asserts_patched", True):
                 _run_cuda_graph_train(compile_=True)
-                stats.append([counters["inductor"][name] for name in names])
+                stats.append(_inductor_disk_cache_counters())
     (miss0, hit0, bypass0), (miss1, hit1, _), (miss2, hit2, _), (miss3, hit3, bypass3) = stats
     assert bypass3 == bypass0, stats
     assert miss1 > miss0 and hit1 == hit0, stats
@@ -4094,6 +4104,31 @@ def test_torch_optimizer_step_compile_capture_muon_like():
         raise unittest.SkipTest("CUDA not available")
     opt_step = _check_optimizer_step(_MuonLike, {"dynamic_state_keys": ["step"]}, ref_opt_factory=_muon_like_float64)
     assert (opt_step._num_traces, opt_step._num_captures) == (1, 1)
+
+
+@unittest.skipIf(torch.__version__ < (2, 12), "the compiled step is only cached with torch >= 2.12")
+def test_torch_optimizer_step_compile_inductor_disk_cache():
+    """
+    torch_optimizer_step "compile": the second compile of the same optimizer step
+    is a hit in Inductor's on-disk cache, and the cached step gives exactly the same params.
+    """
+    if not torch.cuda.is_available():
+        raise unittest.SkipTest("CUDA not available")
+    res = []
+    stats = [_inductor_disk_cache_counters()]
+    with tempfile.TemporaryDirectory(prefix="inductor-disk-cache-test-") as cache_dir:
+        with unittest.mock.patch.dict(os.environ, {"TORCHINDUCTOR_CACHE_DIR": cache_dir}):
+            for _ in range(2):
+                params, _, opt_step = _run_optimizer_step(_MuonLike, opts={"dynamic_state_keys": ["step"]})
+                assert (opt_step._num_traces, opt_step._num_captures) == (1, 1)
+                res.append(params)
+                stats.append(_inductor_disk_cache_counters())
+    (miss0, hit0, bypass0), (miss1, hit1, _), (miss2, hit2, bypass2) = stats
+    assert bypass2 == bypass0, stats
+    assert miss1 > miss0 and hit1 == hit0, stats
+    assert miss2 == miss1 and hit2 > hit1, stats
+    for i, (p, q) in enumerate(zip(*res)):
+        assert torch.equal(p, q), f"param {i} differs with the cached step"
 
 
 def test_torch_optimizer_step_replaced_grads():

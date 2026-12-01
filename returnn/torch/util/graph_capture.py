@@ -67,7 +67,8 @@ and one graph replays across varying batch sizes and lengths.
 Details at the code: warmup/lazy state (:func:`_materialize_optimizer_state`),
 stream discipline and grad buffers (:func:`run_train_step`).
 
-Compile cache: with "compile" and torch >= 2.12, Inductor's on-disk cache stores the compiled step,
+Compile cache: with "compile" and torch >= 2.12, Inductor's on-disk cache stores the compiled step
+(with "variants" the program of every variant, and also the compiled step of :mod:`.optimizer_step`),
 so a later process with the same step skips the Inductor compile.
 The default cache dir is in the temp dir, which is often per job on a cluster:
 set the env var ``RETURNN_CACHE_DIR`` (or ``TORCHINDUCTOR_CACHE_DIR``) to a persistent dir
@@ -93,7 +94,13 @@ from .capture_lock import cuda_graph_capture
 # noinspection PyProtectedMember
 from ..data.extern_data import get_batch_dim_from_extern_data, _get_dyn_dims_from_extern_data
 
-__all__ = ["GraphCapturedTrainStep", "current_step_variant", "graph_pools_reserved", "inductor_fw_compiler"]
+__all__ = [
+    "GraphCapturedTrainStep",
+    "current_step_variant",
+    "graph_pools_reserved",
+    "inductor_fw_compiler",
+    "inductor_disk_cache_ctx",
+]
 
 _current_step_variant = None
 
@@ -445,11 +452,12 @@ def _allow_non_fake_inputs():
 
 
 @contextmanager
-def _inductor_disk_cache_ctx():
+def inductor_disk_cache_ctx():
     """
     Scoped around trace+compile:
     Inductor's on-disk caches (FX graph cache, AOT autograd cache) store and reuse the compiled step,
     also across processes.
+    Used for the model step here and for the optimizer step in :mod:`.optimizer_step`.
 
     - Those caches are bypassed without a shape env ("No shape env"),
       and a static-shape trace has none: provide one via a tracing context.
@@ -1280,7 +1288,7 @@ class GraphCapturedTrainStep:
                 bw_compiler=inner_backend_,
                 partition_fn=partition_fn,
                 decompositions=select_decomp_table(),
-                # all inputs: static shapes also with the shape env of _inductor_disk_cache_ctx
+                # all inputs: static shapes also with the shape env of inductor_disk_cache_ctx
                 num_params_buffers=n_params + len(data_keys) + len(lens_keys) + 1,
             )
         # default mode: step_core computes the grads itself, one inference-style graph,
@@ -1317,7 +1325,7 @@ class GraphCapturedTrainStep:
             return aot_function(
                 step_core_buf_inputs_v212,
                 fw_compiler=backend,
-                # all inputs: static shapes also with the shape env of _inductor_disk_cache_ctx
+                # all inputs: static shapes also with the shape env of inductor_disk_cache_ctx
                 num_params_buffers=n_params + len(data_keys) + len(lens_keys) + 1,
             )
         return aot_function(step_core, fw_compiler=backend)
@@ -1351,7 +1359,7 @@ class GraphCapturedTrainStep:
             torch.cuda.empty_cache()
             raws = [p.raw_tensor for p in self._rf_params]
             # the first call traces and compiles, its execution is thrown away and leaves no trace on the state
-            with self._training_state_preserved(), _allow_non_fake_inputs(), _inductor_disk_cache_ctx():
+            with self._training_state_preserved(), _allow_non_fake_inputs(), inductor_disk_cache_ctx():
                 outs = self._compiled_fn(self._compiled_call_args(raws))
                 if self._partitioned:
                     # the bwd graph compiles on the first backward
@@ -1498,7 +1506,7 @@ class GraphCapturedTrainStep:
                 _current_step_variant = variant
                 compiled_fn = self._make_compiled_step()
                 # the first call traces and compiles, its execution is thrown away and leaves no trace on the state
-                with self._training_state_preserved(), _allow_non_fake_inputs(), _inductor_disk_cache_ctx():
+                with self._training_state_preserved(), _allow_non_fake_inputs(), inductor_disk_cache_ctx():
                     outs = compiled_fn(self._compiled_call_args(raws))
                 del outs
                 torch.cuda.empty_cache()

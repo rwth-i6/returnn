@@ -1056,6 +1056,69 @@ def test_graph_capture_step_variants():
         step.release()
 
 
+@unittest.skipIf(torch.__version__ < (2, 12), "the compiled step is only cached with torch >= 2.12")
+def test_graph_capture_step_variants_inductor_disk_cache():
+    """
+    torch_cuda_graph "variants": the second compile of the same variants is a hit in Inductor's on-disk cache
+    for the program of every variant, and the cached programs give exactly the same loss and grads.
+    """
+    if not torch.cuda.is_available():
+        raise unittest.SkipTest("needs CUDA")
+    import tempfile
+    from unittest import mock
+
+    # noinspection PyProtectedMember
+    from torch._dynamo.utils import counters
+
+    values = [1, 2, 4]
+
+    def _select(*, global_train_step: int, **_kwargs) -> int:
+        return values[global_train_step]
+
+    def _counters() -> Tuple[int, ...]:
+        return tuple(
+            counters["inductor"][f"fxgraph_cache_{kind}"] + counters["aot_autograd"][f"autograd_cache_{kind}"]
+            for kind in ["miss", "hit", "bypass"]
+        )
+
+    rng = torch.Generator()
+    rng.manual_seed(42)
+    batch = {"data": torch.randn(3, 11, 7, generator=rng), "data:seq_len": torch.tensor([11, 5, 8], dtype=torch.int32)}
+    init_params = None
+    res = []
+    stats = [_counters()]
+    with tempfile.TemporaryDirectory(prefix="inductor-disk-cache-test-") as cache_dir:
+        with mock.patch.dict(os.environ, {"TORCHINDUCTOR_CACHE_DIR": cache_dir}):
+            for _ in range(2):
+                step, params, _ = _graph_capture_looped_step(
+                    feat=7,
+                    graph_opts={
+                        "batch_size_bound": 3,
+                        "dim_capacity": {"data": 11},
+                        "variants": {"values": values, "select": _select},
+                    },
+                )
+                try:
+                    with torch.no_grad():
+                        if init_params is None:
+                            init_params = [p.clone() for p in params]
+                        for p, p_init in zip(params, init_params):
+                            p.copy_(p_init)
+                    res.append([])
+                    for i in range(len(values)):
+                        ctx = step.run_train_step(batch, global_train_step=i)
+                        res[-1].append(ctx.losses["loss"].get_summed_loss().raw_tensor.clone())
+                        res[-1] += [p.grad.clone() for p in params]
+                finally:
+                    step.release()
+                stats.append(_counters())
+    (miss0, hit0, bypass0), (miss1, hit1, _), (miss2, hit2, bypass2) = stats
+    assert bypass2 == bypass0, stats
+    assert miss1 - miss0 >= len(values) and hit1 == hit0, stats
+    assert miss2 == miss1 and hit2 - hit1 >= len(values), stats
+    assert all(torch.equal(a, b) for a, b in zip(*res)), "loss or grads differ with the cached programs"
+
+
 def test_graph_capture_step_variants_shared_pool():
     """
     torch_cuda_graph "variants": the graphs of all variants share one pool,
