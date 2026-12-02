@@ -4191,6 +4191,35 @@ class FastBaumWelchPackedGatherOp(NativeOpGenBase):
     )
     out_info = FastBaumWelchPackedOp.out_info
 
+    # shared memory of a CUDA block which every GPU has without opt-in
+    shared_mem_bytes_limit = 48 * 1024
+
+    @classmethod
+    def fits_shared_mem(cls, *, max_seq_states, max_seq_edges):
+        """
+        :param int|T max_seq_states: the maximum state count of one seq
+        :param int|T max_seq_edges: the maximum edge count of one seq
+        :return: whether the automaton of one seq fits into the shared memory of a CUDA block.
+            A tensor when an argument is a tensor.
+        :rtype: bool|T
+        """
+        return (3 * (max_seq_states + 1) + max_seq_edges) * 4 <= cls.shared_mem_bytes_limit
+
+    @staticmethod
+    def enabled_by_config(option: str) -> bool:
+        """
+        :param option: name of the global config option of the backend, e.g. ``"torch_ctc_packed_gather_kernels"``
+        :return: whether the packed CTC loss uses this op: the config option if set,
+            otherwise on with behavior version 39
+        """
+        from returnn.config import get_global_config
+        from returnn.util.basic import BehaviorVersion
+
+        enabled = get_global_config(return_empty_if_none=True).bool(option, None)
+        if enabled is None:
+            enabled = BehaviorVersion.get() >= 39
+        return enabled
+
     c_extra_support_code = copy.copy(common_fast_bw_kernels)
     c_extra_support_code.update(
         {

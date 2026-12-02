@@ -1618,6 +1618,53 @@ def fast_baum_welch_packed(
     return fwdbwd, obs_scores
 
 
+def make_fast_baum_welch_packed_gather_op(**kwargs):
+    """
+    :param kwargs: passed on to OpMaker
+    :return: op
+    """
+    maker = OpMaker(OpDescription.from_gen_base(native_op.FastBaumWelchPackedGatherOp), **kwargs)
+    return maker.make_op()
+
+
+def fast_baum_welch_packed_gather(
+    am_scores, edges, weights, start_end_states, float_idx, seq_starts, edge_offsets, max_seq_states, max_seq_edges
+):
+    """
+    Like :func:`fast_baum_welch_packed`, via :class:`returnn.native_op.FastBaumWelchPackedGatherOp`:
+    faster on the GPU, and the same obs scores in every run.
+    The automaton of one seq must fit into the shared memory of a CUDA block
+    (:func:`returnn.native_op.FastBaumWelchPackedGatherOp.fits_shared_mem`).
+
+    :param tf.Tensor am_scores: (total_time, dim), in -log space, the seqs concatenated along time
+    :param tf.Tensor edges: (4,num_edges), edges of the graph (from,to,emission_idx,sequence_idx)
+    :param tf.Tensor weights: (num_edges,), weights of the edges
+    :param tf.Tensor start_end_states: (2, batch), (start,end) state idx in the automaton
+    :param tf.Tensor float_idx: (max_time, batch) -> 0 or 1, which also gives the recursion length
+    :param tf.Tensor seq_starts: (batch,), int32, ascending, start offset of each seq in the total_time axis
+    :param tf.Tensor edge_offsets: (batch+1,), ascending, seq b owns the edges [edge_offsets[b], edge_offsets[b+1])
+    :param tf.Tensor|int max_seq_states: the maximum state count of one seq
+    :param tf.Tensor|int max_seq_edges: the maximum edge count of one seq
+    :return: (posteriors, obs_scores), posteriors is (total_time, dim), not in -log space,
+        obs_scores is (max_time, batch), in -log space
+    :rtype: (tf.Tensor, tf.Tensor)
+    """
+    op = make_fast_baum_welch_packed_gather_op()
+    float_idx = tf.cast(float_idx, tf.float32)
+    posteriors, obs_scores = op(  # noqa
+        am_scores,
+        edges,
+        weights,
+        start_end_states,
+        float_idx,
+        tf.cast(seq_starts, tf.int32),
+        tf.cast(edge_offsets, tf.int32),
+        max_seq_states,
+        max_seq_edges,
+    )
+    return posteriors, obs_scores
+
+
 def ctc_loss_packed(
     *,
     logits,
@@ -1630,6 +1677,7 @@ def ctc_loss_packed(
     logits_normalize: bool = True,
     blank_index: int = -1,
     edges_bound: Optional[int] = None,
+    gather_kernels: Optional[bool] = None,
 ):
     """
     Packed variant of :func:`ctc_loss`: the logits are one flat buffer over all seqs, no padding.
@@ -1646,6 +1694,12 @@ def ctc_loss_packed(
     :param logits_normalize: apply log_softmax on the logits (default)
     :param blank_index: vocab index of the blank symbol
     :param edges_bound: packed FSA edge layout, see :func:`get_ctc_fsa_fast_bw`
+    :param gather_kernels: use :class:`returnn.native_op.FastBaumWelchPackedGatherOp`,
+        which is faster on the GPU and gives the same loss in every run.
+        By default the config option ``tf_ctc_packed_gather_kernels``,
+        which is on by default with behavior version 39.
+        Its automaton of one seq must fit into the shared memory of a CUDA block, about 1100 labels;
+        a wider targets buffer takes :class:`returnn.native_op.FastBaumWelchPackedOp`.
     :return: loss, shape (batch,)
     :rtype: tf.Tensor
     """
@@ -1658,6 +1712,9 @@ def ctc_loss_packed(
     assert 0 <= blank_index < dim
     seq_starts = tf.cast(seq_starts, tf.int32)
     logits_seq_lens_i32 = tf.cast(logits_seq_lens, tf.int32)
+    gather_op = native_op.FastBaumWelchPackedGatherOp
+    if gather_kernels is None:
+        gather_kernels = gather_op.enabled_by_config("tf_ctc_packed_gather_kernels")
 
     @tf.custom_gradient
     def _loss(logits_):
@@ -1672,8 +1729,12 @@ def ctc_loss_packed(
         seq_mask = sequence_mask_time_major(logits_seq_lens_i32, maxlen=max_seq_len)  # (max_time,batch)
         # every seq owns a contiguous slice of the automaton (see construct_kernel), the op runs one seq per block,
         # with (2*len+3) states at most (2*n_tgt_time+3)
-        n_tgt_time = tf.shape(targets)[1]
-        fwdbwd, obs_scores = fast_baum_welch_packed(
+        n_tgt_time = targets.get_shape().dims[1].value
+        if n_tgt_time is None:
+            n_tgt_time = tf.shape(targets)[1]
+        max_seq_states = 2 * n_tgt_time + 3
+        max_seq_edges = 5 * n_tgt_time + 5
+        opts = dict(
             am_scores=-log_sm,
             edges=edges,
             weights=weights,
@@ -1681,8 +1742,24 @@ def ctc_loss_packed(
             float_idx=seq_mask,
             seq_starts=seq_starts,
             edge_offsets=_ctc_fsa_edge_offsets(targets_seq_lens, n_time=n_tgt_time, edges_bound=edges_bound),
-            max_seq_states=2 * n_tgt_time + 3,
+            max_seq_states=max_seq_states,
         )
+
+        def _bw_scatter():
+            fwdbwd, obs_scores_ = fast_baum_welch_packed(**opts)
+            return tf.exp(-fwdbwd), obs_scores_
+
+        def _bw_gather():
+            return fast_baum_welch_packed_gather(max_seq_edges=max_seq_edges, **opts)
+
+        # bw is the soft alignment, the posteriors, (total,dim)
+        fits = gather_op.fits_shared_mem(max_seq_states=max_seq_states, max_seq_edges=max_seq_edges)
+        if not gather_kernels or fits is False:
+            bw, obs_scores = _bw_scatter()
+        elif fits is True:
+            bw, obs_scores = _bw_gather()
+        else:
+            bw, obs_scores = tf.cond(fits, _bw_gather, _bw_scatter)
         loss_ = obs_scores[0]  # (batch,)
         # per frame, the seq it belongs to, and whether it is content at all:
         # the gap frames of a packed layout are not covered by any seq
@@ -1700,7 +1777,6 @@ def ctc_loss_packed(
             :param tf.Tensor d_loss: (batch,)
             :return: gradient w.r.t. the logits, (total,dim)
             """
-            bw = tf.exp(-fwdbwd)  # (total,dim)
             # p(s|x) - bw w.r.t. the raw logits, -bw if they are already normalized
             grad_x = (tf.exp(log_sm) - bw) if logits_normalize else -bw
             grad_x = where_bc(is_content[:, None], grad_x, 0.0)

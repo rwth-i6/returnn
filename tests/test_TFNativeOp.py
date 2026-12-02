@@ -2061,6 +2061,92 @@ def test_ctc_loss_packed_leading_gap_grad():
         assert (rows == 0).all(), grad
 
 
+def test_ctc_loss_packed_gather_kernels():
+    """
+    :func:`ctc_loss_packed` with ``gather_kernels`` (:class:`returnn.native_op.FastBaumWelchPackedGatherOp`)
+    gives the loss and the gradient of :class:`returnn.native_op.FastBaumWelchPackedOp`,
+    also with a dynamic targets width, where the op is selected in the graph.
+    """
+    from unittest import mock
+
+    logits_np = numpy.random.RandomState(3).randn(23, 6).astype("float32")
+    targets_np = numpy.array([[1, 1, 2], [3, 0, 0], [0, 0, 0], [2, 4, 4]], dtype="int32")
+    logits = tf.constant(logits_np)
+    targets_dyn = tf_compat.v1.placeholder(tf.int32, shape=(None, None), name="targets")
+
+    def _loss_and_grad(targets, gather_kernels):
+        loss = ctc_loss_packed(
+            logits=logits,
+            seq_starts=tf.constant([1, 9, 11, 17]),  # gaps between the seqs
+            logits_seq_lens=tf.constant([7, 1, 5, 4]),
+            max_seq_len=7,
+            targets=targets,
+            targets_seq_lens=tf.constant([3, 1, 0, 3]),
+            blank_index=5,
+            gather_kernels=gather_kernels,
+        )
+        (grad,) = tf.gradients(tf.reduce_sum(loss), [logits])
+        return loss, grad
+
+    fetches = {
+        "scatter": _loss_and_grad(tf.constant(targets_np), False),
+        "gather": _loss_and_grad(tf.constant(targets_np), True),
+        "gather_dyn": _loss_and_grad(targets_dyn, True),
+    }
+    # the automaton does not fit: the graph falls back to the existing op
+    with mock.patch.object(native_op.FastBaumWelchPackedGatherOp, "shared_mem_bytes_limit", 16):
+        fetches["gather_dyn_no_fit"] = _loss_and_grad(targets_dyn, True)
+    res = session.run(fetches, feed_dict={targets_dyn: targets_np})
+    loss_ref, grad_ref = res["scatter"]
+    assert numpy.isfinite(loss_ref).all() and (grad_ref != 0).any(), res
+    for name in ("gather", "gather_dyn", "gather_dyn_no_fit"):
+        loss, grad = res[name]
+        assert_allclose(loss, loss_ref, rtol=1e-5, atol=1e-5, err_msg=name)
+        assert_allclose(grad, grad_ref, rtol=1e-4, atol=1e-5, err_msg=name)
+
+
+def test_ctc_loss_packed_gather_kernels_config_option():
+    """behavior version 39 or the option ``tf_ctc_packed_gather_kernels`` selects the op, the argument overrides"""
+    from unittest import mock
+    from returnn.config import Config, global_config_ctx
+    from returnn.tf import native_op as tf_native_op
+    from returnn.util.basic import BehaviorVersion
+
+    opts = dict(
+        logits=tf.constant(numpy.random.RandomState(5).randn(5, 4).astype("float32")),
+        seq_starts=tf.constant([0]),
+        logits_seq_lens=tf.constant([5]),
+        max_seq_len=5,
+        targets=tf.constant([[1, 2]]),
+        targets_seq_lens=tf.constant([2]),
+        blank_index=3,
+    )
+    used = {}
+    behavior_version_orig_state = BehaviorVersion._get_state()
+    try:
+        for name, version, config, kwargs in [
+            ("bhv38", 38, {}, {}),
+            ("bhv39", 39, {}, {}),
+            ("option_on", 38, {"tf_ctc_packed_gather_kernels": True}, {}),
+            ("option_off", 39, {"tf_ctc_packed_gather_kernels": False}, {}),
+            ("arg_off", 39, {"tf_ctc_packed_gather_kernels": True}, {"gather_kernels": False}),
+            ("arg_on", 38, {"tf_ctc_packed_gather_kernels": False}, {"gather_kernels": True}),
+        ]:
+            BehaviorVersion._reset()
+            BehaviorVersion.set(version)
+            gather_mock = mock.patch.object(
+                tf_native_op,
+                "fast_baum_welch_packed_gather",
+                side_effect=tf_native_op.fast_baum_welch_packed_gather,
+            )
+            with global_config_ctx(Config(config)), gather_mock as gather:
+                ctc_loss_packed(**opts, **kwargs)
+            used[name] = gather.call_count
+    finally:
+        BehaviorVersion._reset(behavior_version_orig_state)
+    assert used == {"bhv38": 0, "bhv39": 1, "option_on": 1, "option_off": 0, "arg_off": 0, "arg_on": 1}, used
+
+
 def test_edit_distance():
     rnd = numpy.random.RandomState(42)
     n_batch = 15

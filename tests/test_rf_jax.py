@@ -1662,6 +1662,73 @@ def test_ctc_loss_packed_leading_gap_grad():
         assert (rows == 0).all(), grad
 
 
+def _ctc_loss_packed_gapped_opts():
+    return dict(
+        seq_starts=jnp.asarray(numpy.array([1, 9, 11, 17], dtype="int32")),  # gaps between the seqs
+        logits_seq_lens=jnp.asarray(numpy.array([7, 1, 5, 4], dtype="int32")),
+        max_seq_len=7,
+        targets=jnp.asarray(numpy.array([[1, 1, 2], [3, 0, 0], [0, 0, 0], [2, 4, 4]], dtype="int32")),
+        targets_seq_lens=jnp.asarray(numpy.array([3, 1, 0, 3], dtype="int32")),
+        blank_index=5,
+    )
+
+
+def test_ctc_loss_packed_gather_kernels():
+    """
+    :func:`ctc_loss_packed` with ``gather_kernels`` (:class:`returnn.native_op.FastBaumWelchPackedGatherOp`)
+    gives the loss and the gradient of :class:`returnn.native_op.FastBaumWelchPackedOp`.
+    """
+    import jax
+    from returnn.jax.util.native_op import ctc_loss_packed
+
+    _rf_jax()
+    logits = jnp.asarray(numpy.random.RandomState(3).randn(23, 6).astype("float32"))
+    opts = _ctc_loss_packed_gapped_opts()
+    res = {}
+    for gather_kernels in (False, True):
+        loss, vjp = jax.vjp(lambda x: ctc_loss_packed(logits=x, gather_kernels=gather_kernels, **opts), logits)
+        (grad,) = vjp(jnp.ones_like(loss))
+        res[gather_kernels] = (numpy.asarray(loss), numpy.asarray(grad))
+    loss_ref, grad_ref = res[False]
+    assert numpy.isfinite(loss_ref).all() and (grad_ref != 0).any(), res
+    loss, grad = res[True]
+    numpy.testing.assert_allclose(loss, loss_ref, rtol=1e-5, atol=1e-5)
+    numpy.testing.assert_allclose(grad, grad_ref, rtol=1e-4, atol=1e-5)
+
+
+def test_ctc_loss_packed_gather_kernels_config_option():
+    """behavior version 39 or the option ``jax_ctc_packed_gather_kernels`` selects the op, the argument overrides"""
+    from unittest import mock
+    from returnn import native_op
+    from returnn.config import Config, global_config_ctx
+    from returnn.jax.util import native_op as jax_native_op
+    from returnn.jax.util.native_op import ctc_loss_packed
+
+    _rf_jax()
+    logits = jnp.asarray(numpy.random.RandomState(3).randn(23, 6).astype("float32"))
+    opts = _ctc_loss_packed_gapped_opts()
+    used = {}
+    behavior_version_orig_state = BehaviorVersion._get_state()
+    try:
+        for name, version, config, kwargs in [
+            ("bhv38", 38, {}, {}),
+            ("bhv39", 39, {}, {}),
+            ("option_on", 38, {"jax_ctc_packed_gather_kernels": True}, {}),
+            ("option_off", 39, {"jax_ctc_packed_gather_kernels": False}, {}),
+            ("arg_off", 39, {"jax_ctc_packed_gather_kernels": True}, {"gather_kernels": False}),
+            ("arg_on", 38, {"jax_ctc_packed_gather_kernels": False}, {"gather_kernels": True}),
+        ]:
+            BehaviorVersion._reset()
+            BehaviorVersion.set(version)
+            make_op_mock = mock.patch.object(jax_native_op, "make_op", side_effect=jax_native_op.make_op)
+            with global_config_ctx(Config(config)), make_op_mock as make_op:
+                ctc_loss_packed(logits=logits, **opts, **kwargs)
+            used[name] = [call.args[0] for call in make_op.call_args_list].count(native_op.FastBaumWelchPackedGatherOp)
+    finally:
+        BehaviorVersion._reset(behavior_version_orig_state)
+    assert used == {"bhv38": 0, "bhv39": 1, "option_on": 1, "option_off": 0, "arg_off": 0, "arg_on": 1}, used
+
+
 def test_checkpoint_is_ocdbt_and_compact():
     """
     Checkpoints must use OCDBT: 18 inodes vs 513 at 169 arrays, ~3.6k vs ~103k over 100 epochs.
