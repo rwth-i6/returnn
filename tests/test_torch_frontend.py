@@ -1148,7 +1148,7 @@ def test_causal_dot_attention_fused_matches_generic():
 
 
 def test_masked_dot_attention_fused_matches_generic():
-    """Under a mask the fused kernel matches the generic composition and runs only where the option turns it on."""
+    """Under a mask the fused kernel matches the float32 generic composition and runs only under the option."""
     from returnn.config import Config, global_config_ctx
 
     if not hasattr(torch.nn.functional, "scaled_dot_product_attention"):
@@ -1174,11 +1174,20 @@ def test_masked_dot_attention_fused_matches_generic():
         return matmul(*args, **kwargs)
 
     for dtype, tolerance, scale in (("float32", 1e-5, None), ("bfloat16", 2e-2, None), ("float32", 1e-5, 0.3)):
+        kernel = torch.__version__ >= ((2, 0) if scale is None else (2, 1))
+        if dtype != "float32" and not kernel:
+            continue
         results = []
         for fused in (True, False):
             calls.clear()
-            raws = {name: raw.to(getattr(torch, dtype)).detach().requires_grad_() for name, raw in base.items()}
-            tensors = {name: Tensor(name, dims=dims[name], dtype=dtype, raw_tensor=raw) for name, raw in raws.items()}
+            run_dtype = dtype if fused else "float32"
+            raws = {
+                name: raw.to(getattr(torch, dtype)).to(getattr(torch, run_dtype)).detach().requires_grad_()
+                for name, raw in base.items()
+            }
+            tensors = {
+                name: Tensor(name, dims=dims[name], dtype=run_dtype, raw_tensor=raw) for name, raw in raws.items()
+            }
             rf.matmul = _counting_matmul
             try:
                 with global_config_ctx(Config({"rf_fused_masked_attention": fused})):
@@ -1193,10 +1202,9 @@ def test_masked_dot_attention_fused_matches_generic():
                     )
             finally:
                 rf.matmul = matmul
-            kernel = torch.__version__ >= ((2, 0) if scale is None else (2, 1))
             assert bool(calls) == (not fused or not kernel), (dtype, scale, fused, calls)
             out_raw = out.copy_transpose((batch, heads, time_dim, v_feat)).raw_tensor
-            out_raw.backward(grad_out.to(out_raw.dtype))
+            out_raw.backward(grad_out.to(getattr(torch, dtype)).to(out_raw.dtype))
             results.append(
                 [torch.where(valid, t.detach().float(), 0.0) for t in (out_raw, *(raws[n].grad for n in "qkv"))]
             )
