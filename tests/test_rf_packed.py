@@ -3063,6 +3063,20 @@ def test_shift_keeps_the_packing():
     time_dim.capacity = None
 
 
+def test_shift_along_the_packed_dim_keeps_the_packing():
+    """a shift along the innermost packed dim stays in the packed dim of its input, also with gap 0"""
+    rf.select_backend_torch()
+    x, batch_dim, time_dim, feat_dim = _make_input(batch_size=3, seq_lens=(7, 5, 4))
+    xp = packed.pack(x)
+    for shift, amount in ((rf.shift_right, 2), (rf.shift_left, 1)):
+        ref = shift(x, axis=time_dim, pad_value=7.0, amount=amount)
+        packed._warned_fallback_ops.clear()
+        out_p = shift(xp, axis=time_dim, pad_value=7.0, amount=amount)
+        assert not packed._warned_fallback_ops, (shift.__name__, packed._warned_fallback_ops)
+        assert out_p.raw_tensor.packed_dim is xp.raw_tensor.packed_dim, shift.__name__
+        _assert_equal_non_padded(out_p, ref, batch_dim, time_dim)
+
+
 def test_regap_of_entirely_empty_sequences():
     """a packing whose sequences are all empty can still be re-laid out"""
     rf.select_backend_torch()
