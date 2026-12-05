@@ -857,12 +857,7 @@ def test_causal_self_att_after_concat_state():
     np.testing.assert_allclose(out_whole, out_concat_two, atol=1e-5, rtol=1e-5)
 
 
-def test_rel_pos_causal_self_att_after_concat_state():
-    """
-    RelPosCausalSelfAttention: whole seq vs first part, then the rest from that state.
-    The rest must see the right relative positions to the first part (the per-seq len of the first part).
-    Also continue step-by-step from the state of the first part.
-    """
+def _run_rel_pos_causal_self_att_parts(forward_step, check):
     time1_dim = Dim(Tensor("time1", [batch_dim], dtype="int32"))
     time2_dim = Dim(Tensor("time2", [batch_dim], dtype="int32"))
     feat_dim = Dim(8, name="feat")
@@ -878,24 +873,17 @@ def test_rel_pos_causal_self_att_after_concat_state():
     def _forward_step(*, model: rf.RelPosCausalSelfAttention, extern_data: TensorDict):
         data1, data2 = extern_data["data1"], extern_data["data2"]
         data, time_dim = rf.concat((data1, time1_dim), (data2, time2_dim))
-
-        # First on the whole sequence
         out, _ = model(data, axis=time_dim)
-        out.mark_as_default_output(shape=(batch_dim, time_dim, value_dim))
-
-        # Now the first part, and then the second part from that state
-        res1, state1 = model(data1, axis=time1_dim)
-        res2, _ = model(data2, axis=time2_dim, state=state1)
-        res_, _ = rf.concat((res1, time1_dim), (res2, time2_dim), out_dim=time_dim)
-        res_.mark_as_output("out_concat_two", shape=(batch_dim, time_dim, value_dim))
-
-        # Now the first part, and then the second part step-by-step from that state.
-        # Only the first frame of the second part: time1 differs per seq, so the rest is not aligned.
-        x_t = rf.gather(data2, axis=time2_dim, indices=0)
-        res_t, _ = model(x_t, axis=single_step_dim, state=state1)
-        res_t.mark_as_output("out_first_step_after_part1", shape=(batch_dim, value_dim))
-        out_t = rf.gather(out, axis=time_dim, indices=time1_dim.get_size_tensor(device=out.device))
-        out_t.mark_as_output("out_whole_first_frame_after_part1", shape=(batch_dim, value_dim))
+        forward_step(
+            model=model,
+            data1=data1,
+            data2=data2,
+            time1_dim=time1_dim,
+            time2_dim=time2_dim,
+            out=out,
+            time_dim=time_dim,
+            value_dim=value_dim,
+        )
 
     for opts in [{}, {"learnable_pos_emb": True}]:
         print("opts:", opts)
@@ -922,14 +910,40 @@ def test_rel_pos_causal_self_att_after_concat_state():
             dyn_dim_min_sizes={time1_dim: 2, time2_dim: 2},
             dyn_dim_max_sizes={time1_dim: 7, time2_dim: 5},
         )
-        out_whole = res["output"].raw_tensor
-        np.testing.assert_allclose(res["out_concat_two"].raw_tensor, out_whole, atol=1e-5, rtol=1e-5)
-        np.testing.assert_allclose(
-            res["out_first_step_after_part1"].raw_tensor,
-            res["out_whole_first_frame_after_part1"].raw_tensor,
-            atol=1e-5,
-            rtol=1e-5,
-        )
+        check(res)
+
+
+def test_rel_pos_causal_self_att_after_concat_state():
+    """RelPosCausalSelfAttention: whole seq vs first part, then the rest as a chunk from that state."""
+
+    def _forward_step(*, model, data1, data2, time1_dim, time2_dim, out, time_dim, value_dim):
+        out.mark_as_default_output(shape=(batch_dim, time_dim, value_dim))
+        res1, state1 = model(data1, axis=time1_dim)
+        res2, _ = model(data2, axis=time2_dim, state=state1)
+        res_, _ = rf.concat((res1, time1_dim), (res2, time2_dim), out_dim=time_dim)
+        res_.mark_as_output("out_concat_two", shape=(batch_dim, time_dim, value_dim))
+
+    def _check(res):
+        np.testing.assert_allclose(res["out_concat_two"].raw_tensor, res["output"].raw_tensor, atol=1e-5, rtol=1e-5)
+
+    _run_rel_pos_causal_self_att_parts(_forward_step, _check)
+
+
+def test_rel_pos_causal_self_att_single_step_after_state():
+    """RelPosCausalSelfAttention: first part, then one single step from that state (per-seq history len)."""
+
+    def _forward_step(*, model, data1, data2, time1_dim, time2_dim, out, time_dim, value_dim):
+        _, state1 = model(data1, axis=time1_dim)
+        x_t = rf.gather(data2, axis=time2_dim, indices=0)
+        res_t, _ = model(x_t, axis=single_step_dim, state=state1)
+        res_t.mark_as_default_output(shape=(batch_dim, value_dim))
+        out_t = rf.gather(out, axis=time_dim, indices=time1_dim.get_size_tensor(device=out.device))
+        out_t.mark_as_output("out_whole", shape=(batch_dim, value_dim))
+
+    def _check(res):
+        np.testing.assert_allclose(res["output"].raw_tensor, res["out_whole"].raw_tensor, atol=1e-5, rtol=1e-5)
+
+    _run_rel_pos_causal_self_att_parts(_forward_step, _check)
 
 
 def test_causal_self_att_bounded_cache_overflow_fails():

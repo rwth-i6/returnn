@@ -881,11 +881,9 @@ class RelPosCausalSelfAttention(CausalSelfAttention):
     ) -> Tuple[Tensor, CausalSelfAttentionState]:
         """forward"""
         q, k, v = self.forward_qkv(source)
-        # A seq continuing from a non-empty state (e.g. a prefix):
-        # its frames are at positions accum_len+i in the kv history, not at i.
-        # (For single_step_dim, _make_indices derives the offset from the kv history itself.)
-        query_offset = None
-        if axis != single_step_dim and state and state.accum_axis.dimension != 0:
+        # Continuing from a state (e.g. a prefix): the query starts after the history.
+        query_offset = 0
+        if axis != single_step_dim and state:
             query_offset = state.accum_axis.get_size_tensor_or_int(device=source.device)
         k, v, hist_dim, new_state = _causal_self_att_step(k, v, axis=axis, state=state, self=self)
 
@@ -898,7 +896,7 @@ class RelPosCausalSelfAttention(CausalSelfAttention):
                 query_spatial_dim=axis,
                 key_value_spatial_dim=hist_dim,
                 feat_dim=self.pos_emb_feat_dim,
-                query_offset=query_offset if query_offset is not None else 0,
+                query_offset=query_offset,
                 device=source.device,
             )
         # pos_emb_spatial_dim is 2*time1-1 if axis!=single_step_dim, else time1
@@ -1213,23 +1211,20 @@ def relative_positional_encoding(
       Can be a tensor, e.g. of shape [B] when the history length differs per seq.
     :return: tensor of shape [spatial_dim * 2 - 1, feat_dim], and the out spatial dim (spatial_dim * 2 - 1).
       In the center is the rel pos i-j=0. All to the right are for i-j>0, all to the left for i-j<0.
-      With a per-seq history length (a tensor ``query_offset``, or a single-step kv dim with per-seq sizes),
-      the output also has those (batch) dims.
+      With a per-seq query offset, the output also has its dims.
     """
     if not dtype:
         dtype = rf.get_default_float_dtype()
     if not device:
         device = rf.get_default_device()
-    # The query offset can be per seq (e.g. [B]),
-    # explicitly given, or for single_step_dim derived from the kv seq lens (see _make_indices).
-    # Then the encoding has those dims as well.
-    offset_dims = set(query_offset.dims) if isinstance(query_offset, Tensor) else set()
-    if query_spatial_dim == single_step_dim and key_value_spatial_dim.dyn_size_ext is not None:
-        offset_dims.update(key_value_spatial_dim.dyn_size_ext.dims)
-    # The cache key does not cover such per-seq dims (they are not in the key),
-    # so only use the cache when there are none.
+    # The cache key misses the dims of per-seq kv sizes in the single-step case (fixed by #2051).
+    use_cache = not (
+        query_spatial_dim == single_step_dim
+        and key_value_spatial_dim.dyn_size_ext is not None
+        and key_value_spatial_dim.dyn_size_ext.dims
+    )
     cache_key = (query_spatial_dim, key_value_spatial_dim, feat_dim, query_offset, dtype, device)
-    if not offset_dims:
+    if use_cache:
         cache_entry = _relative_positional_encoding_cache.get(cache_key)
         if cache_entry is not None:
             return cache_entry
@@ -1247,11 +1242,11 @@ def relative_positional_encoding(
         arg, feat_dim_ = rf.replace_dim(arg, in_dim=feat_dim_, out_dim=feat_dim)
         emb = rf.sin(arg)
         emb.verify_out_shape(
-            ({out_spatial_dim, feat_dim} if out_spatial_dim != single_step_dim else {feat_dim}) | offset_dims,
+            set(indices.dims) | {feat_dim},  # incl. dims of a per-seq query offset
             allow_missing_implicit_dims=True,
         )
         emb.feature_dim = feat_dim
-        if not offset_dims:
+        if use_cache:
             _relative_positional_encoding_cache.set(cache_key, (emb, out_spatial_dim))
         return emb, out_spatial_dim
 
