@@ -40,6 +40,7 @@ def dot_attention(
     att_dropout_broadcast: Optional[bool] = None,
     causal_query_spatial_dim: Optional[Dim] = None,
     scale: Optional[float] = None,
+    attention_mask: Optional[Tensor] = None,
     query_group: Optional[Tensor] = None,
     key_group: Optional[Tensor] = None,
     group_mode: str = "equal",
@@ -73,12 +74,19 @@ def dot_attention(
         and extra query dims must never change behavior.
         Backends use this to select fused causal implementations.
     :param scale: scaling factor applied prior to softmax. default: ``key_dim ** -0.5``
+    :param attention_mask: bool, over ``axis`` and (some of) the query dims: which keys every query attends,
+        for a structure the groups cannot state, e.g. the nodes of a tree, each attending its ancestors and itself.
+        Backends compute the energies of all keys and mask them.
+        The keys need their own ``axis``, which the query does not have:
+        for self-attention, :func:`replace_dim` the keys and values first.
+        A query without any key it may attend has no defined result.
+        Not together with ``causal_query_spatial_dim`` or the groups.
     :param query_group: int, over (some of) the query dims: the group every query belongs to.
         Together with ``key_group`` this restricts which keys a query attends,
         e.g. a label to the encoder frames of its chunk.
         It states the structure with one number per query and per key,
-        where a boolean mask over (queries, keys) is the full lattice,
-        which no backend can do anything with but compute all of it.
+        so a backend with a kernel for it computes the energies of those keys only,
+        where with ``attention_mask`` every backend computes the energies of all keys.
         A query without any key it may attend has no defined result.
         With ``max_group_size`` that result is finite (so padded rows are harmless),
         otherwise it depends on the backend.
@@ -94,6 +102,15 @@ def dot_attention(
     """
     if att_dropout_broadcast is None:
         att_dropout_broadcast = _att_dropout_broadcast_default()
+    if attention_mask is not None:
+        assert causal_query_spatial_dim is None and query_group is None and key_group is None, (
+            "dot_attention: attention_mask together with causal or the groups is not supported"
+        )
+        assert attention_mask.dtype == "bool", f"dot_attention: attention_mask {attention_mask} must be bool"
+        assert axis in attention_mask.dims_set, f"dot_attention: attention_mask {attention_mask} needs axis {axis}"
+        assert axis not in query.dims_set, (
+            f"dot_attention: with attention_mask, the keys need their own axis, not {axis} of the query {query}"
+        )
     key_ranges = None
     if query_group is not None or key_group is not None:
         assert query_group is not None and key_group is not None, "dot_attention: query_group and key_group go together"
@@ -134,7 +151,7 @@ def dot_attention(
         att_dropout_broadcast=att_dropout_broadcast,
         causal_query_spatial_dim=causal_query_spatial_dim,
         scale=scale,
-        attention_mask=None,
+        attention_mask=attention_mask,
         key_ranges=key_ranges,
     )
 
@@ -435,8 +452,14 @@ class SelfAttentionBase(rf.Module):
         )
         return q, k, v
 
-    def attention(self, q: Tensor, k: Tensor, v: Tensor, *, kv_axis: Dim) -> Tensor:
-        """apply attention"""
+    def attention(
+        self, q: Tensor, k: Tensor, v: Tensor, *, kv_axis: Dim, attention_mask: Optional[Tensor] = None
+    ) -> Tensor:
+        """
+        apply attention
+
+        :param attention_mask: see :func:`dot_attention`
+        """
         att = dot_attention(
             q,
             k,
@@ -445,6 +468,7 @@ class SelfAttentionBase(rf.Module):
             axis=kv_axis,
             att_dropout=self.att_dropout,
             att_dropout_broadcast=self.att_dropout_broadcast,
+            attention_mask=attention_mask,
         )
         output, _ = rf.merge_dims(att, dims=(self.num_heads, self.value_dim_per_head), out_dim=self.value_dim_total)
         if self.proj:

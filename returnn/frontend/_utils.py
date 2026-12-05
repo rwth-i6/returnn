@@ -358,6 +358,30 @@ def should_use_fused_causal_attention() -> bool:
     return BehaviorVersion.get() >= 41
 
 
+def should_use_fused_masked_attention() -> bool:
+    """
+    :return: whether attention with a boolean ``attention_mask`` tensor and without the ``is_causal`` flag
+        may go through a backend's fused kernel instead of the generic composition.
+        The fused kernel still computes the energies of all keys,
+        but it does not keep the attention weights for the backward pass.
+        Its values differ from the generic path within the float tolerance,
+        also where the groups of :func:`rf.dot_attention` go through a mask internally,
+        so it is off unless the config turns it on.
+        Config option ``rf_fused_masked_attention: bool``, else False.
+    """
+    from returnn.config import get_global_config
+
+    config = get_global_config(raise_exception=False)
+    config_value = None
+    if config:
+        if "rf_fused_masked_attention" in config.typed_dict:
+            config_value = config.typed_dict["rf_fused_masked_attention"]
+            assert config_value is None or isinstance(config_value, bool)
+        elif "rf_fused_masked_attention" in config.dict:
+            config_value = config.bool("rf_fused_masked_attention", None)
+    return bool(config_value)
+
+
 def keep_dtype(out: Tensor, dtype: str) -> Tensor:
     """
     :return: out cast to dtype if it was promoted away from it and

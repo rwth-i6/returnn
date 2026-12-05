@@ -2399,12 +2399,13 @@ class TorchBackend(Backend[torch.Tensor]):
     ) -> Tensor:
         """
         Scaled dot-product attention through the fused torch kernel when it is causal with no attention mask tensor,
-        else the generic composition.
+        or when it is not causal and has a boolean attention mask, else the generic composition.
 
         :param query: {..., query_spatial_dim, qk_feat_dim}
         :param key: {..., kv_spatial_dim, qk_feat_dim}
         :param value: {..., kv_spatial_dim, v_feat_dim}
-        :param attention_mask: additive or boolean mask, only the generic composition takes one
+        :param attention_mask: additive or boolean mask, the fused kernel takes a boolean one
+            where :func:`_utils.should_use_fused_masked_attention` allows it
         :param att_dropout: dropout on the attention weights
         :param att_dropout_broadcast: whether that dropout broadcasts over all but the kv spatial dim
         :param v_feat_dim: feature dim of value
@@ -2416,17 +2417,23 @@ class TorchBackend(Backend[torch.Tensor]):
         :return: attention output, see :func:`rf.dot_attention`
         """
         out = None
-        if is_causal and attention_mask is None and _utils.should_use_fused_causal_attention():
-            out = _fused_causal_attention(
+        if is_causal and attention_mask is None:
+            fused = _utils.should_use_fused_causal_attention()
+        else:
+            fused = not is_causal and attention_mask is not None and _utils.should_use_fused_masked_attention()
+        if fused:
+            out = _fused_attention(
                 query,
                 key,
                 value,
+                attention_mask=attention_mask,
                 att_dropout=att_dropout,
                 att_dropout_broadcast=att_dropout_broadcast,
                 v_feat_dim=v_feat_dim,
                 qk_feat_dim=qk_feat_dim,
                 kv_spatial_dim=kv_spatial_dim,
                 query_spatial_dim=query_spatial_dim,
+                is_causal=is_causal,
                 scale=scale,
             )
         if out is None:
@@ -3234,39 +3241,52 @@ def _conv_depthwise_1d_triton(
     return out
 
 
-def _fused_causal_attention(
+def _fused_attention(
     query: Tensor,
     key: Tensor,
     value: Tensor,
     *,
+    attention_mask: Optional[Tensor],
     att_dropout: float,
     att_dropout_broadcast: bool,
     v_feat_dim: Dim,
     qk_feat_dim: Dim,
     kv_spatial_dim: Dim,
     query_spatial_dim: Dim,
+    is_causal: bool,
     scale: Optional[float],
 ) -> Optional[Tensor]:
     """
-    Causal attention through the fused torch kernel, which never materializes the energies,
-    for right-padded sequences where the causal mask alone keeps every valid query position on valid keys.
+    Attention through the fused torch kernel, which never materializes the energies, causal or under a boolean mask.
 
     :param query: {..., query_spatial_dim, qk_feat_dim}
     :param key: {..., kv_spatial_dim, qk_feat_dim}
     :param value: {..., kv_spatial_dim, v_feat_dim}
+    :param attention_mask: bool, over kv_spatial_dim and (some of) the query dims: which keys every query attends,
+        None where it is causal. The padded keys are masked on top, as the generic composition does in its softmax.
     :param att_dropout: dropout on the attention weights
     :param att_dropout_broadcast: whether that dropout broadcasts over all but the kv spatial dim
     :param v_feat_dim: feature dim of value
     :param qk_feat_dim: feature dim of query and key
     :param kv_spatial_dim: spatial dim of key and value the attention reduces
-    :param query_spatial_dim: spatial dim of query, as long as kv_spatial_dim
+    :param query_spatial_dim: spatial dim of query, as long as kv_spatial_dim where it is causal,
+        for right-padded sequences where the causal mask alone keeps every valid query position on valid keys
+    :param is_causal: whether query position i attends kv positions up to i, exactly where there is no mask
     :param scale: applied to the energies, the inverse root of the key dim when not given
     :return: the attention output {..., query_spatial_dim, v_feat_dim}, or None where the fused kernel does not apply
     """
+    assert is_causal == (attention_mask is None), "the fused kernel is causal or under a mask"
     raws = (query.raw_tensor, key.raw_tensor, value.raw_tensor)
     common = [d for d in query.dims if d not in (query_spatial_dim, qk_feat_dim)]
     key_extra = [d for d in key.dims if d not in (kv_spatial_dim, qk_feat_dim) and d not in common]
     value_extra = [d for d in value.dims if d not in (kv_spatial_dim, v_feat_dim) and d not in common]
+    mask_dims = common + [query_spatial_dim, kv_spatial_dim]
+    if attention_mask is not None:
+        if attention_mask.dtype != "bool":
+            return None
+        if kv_spatial_dim.need_masking():
+            padding = kv_spatial_dim.get_mask(device=attention_mask.device)
+            attention_mask = rf.combine_bc(attention_mask, "logical_and", padding)
     train_flag = rf.get_run_ctx().is_train_flag_enabled(func=rf.dropout)
     if (
         any(not isinstance(raw, torch.Tensor) or not raw.dtype.is_floating_point for raw in raws)
@@ -3279,6 +3299,7 @@ def _fused_causal_attention(
         or v_feat_dim not in value.dims
         or key_extra
         or value_extra
+        or (attention_mask is not None and any(d not in mask_dims for d in attention_mask.dims))
         or not isinstance(train_flag, bool)
         or (att_dropout > 0.0 and train_flag and att_dropout_broadcast)
         or torch.onnx.is_in_onnx_export()
@@ -3293,17 +3314,19 @@ def _fused_causal_attention(
     q_raw = query.copy_compatible_to_dims_raw(common + [query_spatial_dim, qk_feat_dim]).to(dtype)
     k_raw = key.copy_compatible_to_dims_raw(common + [kv_spatial_dim, qk_feat_dim]).to(dtype)
     v_raw = value.copy_compatible_to_dims_raw(common + [kv_spatial_dim, v_feat_dim]).to(dtype)
-    if q_raw.shape[-2] != k_raw.shape[-2]:
+    if is_causal and q_raw.shape[-2] != k_raw.shape[-2]:
         return None
     k_raw = k_raw.expand(*q_raw.shape[:-2], *k_raw.shape[-2:])
     v_raw = v_raw.expand(*q_raw.shape[:-2], *v_raw.shape[-2:])
+    mask_raw = None if attention_mask is None else attention_mask.copy_compatible_to_dims_raw(mask_dims)
 
     out_raw = torch.nn.functional.scaled_dot_product_attention(
         q_raw,
         k_raw,
         v_raw,
+        attn_mask=mask_raw,
         dropout_p=att_dropout if train_flag else 0.0,
-        is_causal=True,
+        is_causal=is_causal,
         **({} if scale is None else {"scale": scale}),
     )
     out = Tensor(

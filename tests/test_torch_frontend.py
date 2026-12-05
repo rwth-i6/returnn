@@ -1147,6 +1147,63 @@ def test_causal_dot_attention_fused_matches_generic():
             torch.testing.assert_close(fused_raw, generic_raw, atol=tolerance, rtol=tolerance)
 
 
+def test_masked_dot_attention_fused_matches_generic():
+    """Under a mask the fused kernel matches the generic composition and runs only where the option turns it on."""
+    from returnn.config import Config, global_config_ctx
+
+    if not hasattr(torch.nn.functional, "scaled_dot_product_attention"):
+        raise unittest.SkipTest("torch without scaled_dot_product_attention")
+    torch.manual_seed(42)
+    batch, heads = Dim(3, name="batch"), Dim(2, name="heads")
+    lens = torch.tensor([5, 4, 2], dtype=torch.int32)
+    time_dim = Dim(Tensor("time", [batch], dtype="int32", raw_tensor=lens), name="time", capacity=5)
+    kv_dim = Dim(Tensor("kv", [batch], dtype="int32", raw_tensor=lens.clone()), name="kv", capacity=5)
+    feat, v_feat = Dim(8, name="feat"), Dim(6, name="v_feat")
+    base = {name: torch.randn(3, 2, 5, 8 if name != "v" else 6) for name in ("q", "k", "v")}
+    grad_out = torch.randn(3, 2, 5, 6)
+    valid = rf.sequence_mask([batch, time_dim]).copy_transpose((batch, time_dim)).raw_tensor[:, None, :, None]
+    attends = torch.rand(3, 5, 5) < 0.5
+    attends[:, :, 0] = True
+    attention_mask = Tensor("attends", dims=[batch, time_dim, kv_dim], dtype="bool", raw_tensor=attends)
+    dims = {"q": [batch, heads, time_dim, feat], "k": [batch, heads, kv_dim, feat], "v": [batch, heads, kv_dim, v_feat]}
+
+    matmul, calls = rf.matmul, []
+
+    def _counting_matmul(*args, **kwargs):
+        calls.append(kwargs.get("reduce"))
+        return matmul(*args, **kwargs)
+
+    for dtype, tolerance, scale in (("float32", 1e-5, None), ("bfloat16", 2e-2, None), ("float32", 1e-5, 0.3)):
+        results = []
+        for fused in (True, False):
+            calls.clear()
+            raws = {name: raw.to(getattr(torch, dtype)).detach().requires_grad_() for name, raw in base.items()}
+            tensors = {name: Tensor(name, dims=dims[name], dtype=dtype, raw_tensor=raw) for name, raw in raws.items()}
+            rf.matmul = _counting_matmul
+            try:
+                with global_config_ctx(Config({"rf_fused_masked_attention": fused})):
+                    out = rf.dot_attention(
+                        tensors["q"],
+                        tensors["k"],
+                        tensors["v"],
+                        key_dim=feat,
+                        axis=kv_dim,
+                        attention_mask=attention_mask,
+                        scale=scale,
+                    )
+            finally:
+                rf.matmul = matmul
+            kernel = torch.__version__ >= ((2, 0) if scale is None else (2, 1))
+            assert bool(calls) == (not fused or not kernel), (dtype, scale, fused, calls)
+            out_raw = out.copy_transpose((batch, heads, time_dim, v_feat)).raw_tensor
+            out_raw.backward(grad_out.to(out_raw.dtype))
+            results.append(
+                [torch.where(valid, t.detach().float(), 0.0) for t in (out_raw, *(raws[n].grad for n in "qkv"))]
+            )
+        for fused_raw, generic_raw in zip(*results):
+            torch.testing.assert_close(fused_raw, generic_raw, atol=tolerance, rtol=tolerance)
+
+
 if __name__ == "__main__":
     better_exchook.install()
     if len(sys.argv) <= 1:
