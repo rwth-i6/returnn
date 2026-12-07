@@ -443,6 +443,7 @@ def test_conv2d_torch_channels_last_cuda():
             (dict(padding="same", strides=[3, 1]), True),
             (dict(padding="same", strides=[3, 1], n_batch=1), True),
             (dict(padding="same", strides=[3, 1], n_batch=1, traced=True), True),
+            (dict(padding="same", strides=[3, 1], n_batch=0), True),
             (dict(padding="same", strides=[2, 2], traced=True), True),
             (dict(padding="same"), True),
             (dict(padding="valid", strides=2), True),
@@ -474,9 +475,8 @@ def test_conv2d_torch_channels_last_cuda():
                 )
             else:
                 for value, ref in zip([out] + list(grads), [out_ref] + list(grads_ref)):
-                    torch.testing.assert_close(
-                        value, ref, rtol=1e-4, atol=1e-4 * float(ref.abs().max()), msg=str(conv_opts)
-                    )
+                    atol = 1e-4 * float(ref.abs().max()) if ref.numel() else 0.0
+                    torch.testing.assert_close(value, ref, rtol=1e-4, atol=atol, msg=str(conv_opts))
 
 
 def test_maxpool1d_padding_valid():
