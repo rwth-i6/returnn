@@ -1181,6 +1181,33 @@ def test_slice_neg_end():
     run_model(extern_data, lambda **_kwargs: rf.Module(), _forward_step, dyn_dim_max_sizes={time_dim: 1})
 
 
+def test_slice_neg_start():
+    import torch
+
+    rf.select_backend_torch()
+    batch_dim_ = Dim(2, name="batch")
+    feat_dim = Dim(5, name="feat")
+    x_raw = torch.arange(10, dtype=torch.float32).reshape(2, 5)
+    x = rf.convert_to_tensor(x_raw, dims=[batch_dim_, feat_dim])
+    for kwargs, ref in [
+        (dict(start=-2), x_raw[:, -2:]),
+        (dict(start=-3, end=-1), x_raw[:, -3:-1]),
+        (dict(start=-2, size=2), x_raw[:, -2:]),
+    ]:
+        y, out_dim = rf.slice(x, axis=feat_dim, **kwargs)
+        torch.testing.assert_close(y.copy_compatible_to_dims_raw([batch_dim_, out_dim]), ref)
+
+    # dynamic dim: counts from the end of each seq, not from the end of the padded tensor
+    lens = [5, 3]
+    time_dim = Dim(Tensor("time", [batch_dim_], dtype="int32", raw_tensor=torch.tensor(lens, dtype=torch.int32)))
+    x = rf.convert_to_tensor(x_raw, dims=[batch_dim_, time_dim])
+    for kwargs, ref_slice in [(dict(start=-2), slice(-2, None)), (dict(start=-3, end=-1), slice(-3, -1))]:
+        y, out_dim = rf.slice(x, axis=time_dim, **kwargs)
+        y_raw = y.copy_compatible_to_dims_raw([batch_dim_, out_dim])
+        for b, n in enumerate(lens):
+            torch.testing.assert_close(y_raw[b], x_raw[b, :n][ref_slice])
+
+
 def test_slice_start_zero_tensor():
     time_dim = Dim(Tensor("time", [batch_dim], dtype="int32"))
     extern_data = TensorDict(
