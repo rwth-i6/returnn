@@ -22,6 +22,21 @@ and not listing legacy/deprecated parameters.
 Version History
 ---------------
 
+Behavior version 40 (2026-12-08)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Average pooling (``rf.pool`` with ``mode="avg"``, e.g. ``rf.pool1d``)
+does not count padding in the divisor anymore:
+neither the padded frames of the shorter seqs in a batch,
+nor the zero padding added for ``padding="same"`` with striding (consistent same padding).
+So the result is the mean over the valid frames of the window,
+and the result for a seq does not depend on the length of the other seqs in the batch.
+
+Before, the padded frames were masked to zero but still counted,
+so e.g. the last frame of a shorter seq got a smaller value in a batch than alone.
+
+There is also the global config option ``rf_avg_pool_exclude_padding: bool`` to override in both directions.
+
 Behavior version 39 (2026-12-01)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
