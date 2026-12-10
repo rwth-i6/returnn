@@ -371,8 +371,14 @@ class Engine(EngineBase):
                 float_dtype=self._default_float_dtype,
                 params=list(self._pt_model.parameters()),
                 run_step=(
-                    lambda extern_data_, *, step, func=None, **func_kwargs: self._run_step(
-                        extern_data_, train_flag=True, train_func=True, step=step, func=func, func_kwargs=func_kwargs
+                    lambda extern_data_, *, step, epoch, func=None, **func_kwargs: self._run_step(
+                        extern_data_,
+                        train_flag=True,
+                        train_func=True,
+                        step=step,
+                        epoch=epoch,
+                        func=func,
+                        func_kwargs=func_kwargs,
                     )
                 ),
                 # opts "segmented": the two segments of the train step, see graph_capture
@@ -948,7 +954,7 @@ class Engine(EngineBase):
                     # (see returnn.torch.util.graph_capture; created in init_train_from_config)
                     extern_data = None
                     train_ctx = self._graph_capture.run_train_step(
-                        extern_data_raw, global_train_step=self.global_train_step
+                        extern_data_raw, global_train_step=self.global_train_step, epoch=self.epoch
                     )
                     total_loss = None
                 else:
@@ -1615,6 +1621,7 @@ class Engine(EngineBase):
         train_flag: bool = False,
         train_func: bool,
         step: Optional[Union[int, Tensor]] = None,
+        epoch: Optional[Union[int, Tensor]] = None,
         _inside_wrapped: bool = False,
         func: Optional[Callable] = None,
         func_kwargs: Optional[Dict[str, Any]] = None,
@@ -1625,6 +1632,7 @@ class Engine(EngineBase):
         :param train_func: whether to run the train step func (losses) or the forward step func (outputs)
         :param step: override for the run-ctx global train step
             (e.g. a device tensor under CUDA-graph capture, see :mod:`returnn.torch.util.graph_capture`)
+        :param epoch: override for the run-ctx epoch, like ``step``
         :param _inside_wrapped: internal, for the DDP-wrapped module call
         :param func: a function to run instead of the configured step function, under the same run ctx,
             e.g. one segment of a train step (see ``torch_cuda_graph`` "segmented")
@@ -1638,16 +1646,16 @@ class Engine(EngineBase):
 
         if step is None:
             step = self.global_train_step
+        if epoch is None:
+            epoch = self.epoch
         if train_func:
             assert self._train_step_func is not None
             f = self._train_step_func
-            rf.init_train_step_run_ctx(train_flag=train_flag, step=step, epoch=self.epoch)
+            rf.init_train_step_run_ctx(train_flag=train_flag, step=step, epoch=epoch)
         else:
             assert self._forward_step_func is not None, "define forward_step in the config"
             f = self._forward_step_func
-            rf.init_forward_step_run_ctx(
-                expected_outputs=self._forward_step_expected_outputs, step=step, epoch=self.epoch
-            )
+            rf.init_forward_step_run_ctx(expected_outputs=self._forward_step_expected_outputs, step=step, epoch=epoch)
         if func is not None:
             f = func
         elif train_func and getattr(f, "graph_segments", None) is not None and not rf.is_static_traceable():
