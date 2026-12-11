@@ -2528,15 +2528,30 @@ class TorchBackend(Backend[torch.Tensor]):
                 groups=groups or 1,
             )
         elif len(filter_size) == 2:
-            out_raw = torch.nn.functional.conv2d(
-                src_raw,
-                weight=filter.raw_tensor,
-                bias=bias.raw_tensor if bias is not None else None,
-                stride=strides or 1,
-                padding=padding,
-                dilation=dilation_rate or 1,
-                groups=groups or 1,
-            )
+            out_raw = None
+            if (
+                src_raw.is_cuda
+                and (not groups or groups == 1)
+                and _is_unit_conv_arg(dilation_rate)
+                and not isinstance(padding, str)
+            ):
+                out_raw = _conv2d_channels_last(
+                    src_raw,
+                    filter.raw_tensor,
+                    bias.raw_tensor if bias is not None else None,
+                    strides=strides or 1,
+                    padding=padding,
+                )
+            if out_raw is None:
+                out_raw = torch.nn.functional.conv2d(
+                    src_raw,
+                    weight=filter.raw_tensor,
+                    bias=bias.raw_tensor if bias is not None else None,
+                    stride=strides or 1,
+                    padding=padding,
+                    dilation=dilation_rate or 1,
+                    groups=groups or 1,
+                )
         elif len(filter_size) == 3:
             out_raw = torch.nn.functional.conv3d(
                 src_raw,
@@ -2992,6 +3007,62 @@ def _is_unit_conv_arg(value: Optional[Union[int, Sequence[int]]]) -> bool:
     if value is None or value == 1:
         return True
     return isinstance(value, (list, tuple)) and all(v == 1 for v in value)
+
+
+def _conv2d_channels_last(
+    src_raw: torch.Tensor,
+    filter_raw: torch.Tensor,
+    bias_raw: Optional[torch.Tensor],
+    *,
+    strides: Union[int, Sequence[int]],
+    padding: Union[int, Sequence[int]],
+) -> Optional[torch.Tensor]:
+    """
+    2-D conv (one group, no dilation) on CUDA through :mod:`returnn.torch.util.conv2d_channels_last`,
+    when the global config option ``torch_conv2d_channels_last: bool`` is set (default off).
+    cuDNN's half-precision kernels are faster channels last.
+    An input in another layout is copied once, so this pays when consecutive convs use it.
+    Under CUDA autocast the operands are cast to the autocast dtype first, as torch's conv would cast them.
+
+    :param src_raw: (batch, in_channels, height, width)
+    :param filter_raw: (out_channels, in_channels, filter_height, filter_width)
+    :param bias_raw: (out_channels,) or None
+    :param strides: for both spatial dims, or per spatial dim
+    :param padding: zero padding on both sides, for both spatial dims, or per spatial dim
+    :return: (batch, out_channels, out_height, out_width),
+        or None when the option is not set, for one input channel
+        (torch cannot tell its channels-last layout from the contiguous one),
+        for other dtypes than float16, bfloat16 and float32, or when torch would reject the mixed dtypes
+    """
+    from returnn.config import get_global_config
+
+    if not get_global_config(return_empty_if_none=True).bool("torch_conv2d_channels_last", False):
+        return None
+    if src_raw.shape[1] == 1:
+        return None
+    operands = [src_raw, filter_raw] + ([bias_raw] if bias_raw is not None else [])
+    if not all(operand.dtype in (torch.float16, torch.bfloat16, torch.float32) for operand in operands):
+        return None
+    # torch 2.4: torch.library.custom_op, and the autocast queries by device type
+    if torch.__version__ < (2, 4) or torch.onnx.is_in_onnx_export():
+        return None
+    if torch.is_autocast_enabled("cuda"):
+        amp_dtype = torch.get_autocast_dtype("cuda")
+        src_raw, filter_raw = src_raw.to(amp_dtype), filter_raw.to(amp_dtype)
+        bias_raw = bias_raw.to(amp_dtype) if bias_raw is not None else None
+    elif any(operand.dtype != src_raw.dtype for operand in operands):
+        return None
+    from returnn.torch.util.conv2d_channels_last import conv2d_channels_last
+
+    out_raw = conv2d_channels_last(
+        src_raw.permute(0, 2, 3, 1),
+        filter_raw,
+        strides=[strides] * 2 if isinstance(strides, int) else list(strides),
+        padding=[padding] * 2 if isinstance(padding, int) else list(padding),
+    )
+    if bias_raw is not None:
+        out_raw = out_raw + bias_raw
+    return out_raw.permute(0, 3, 1, 2)
 
 
 # noinspection PyShadowingBuiltins

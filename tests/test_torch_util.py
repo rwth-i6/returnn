@@ -874,6 +874,36 @@ def test_depthwise_conv1d_triton_weight_grad_scratch_independent_of_rows():
     assert peaks[0] == peaks[1], peaks
 
 
+def test_conv2d_channels_last_batch_dim_stride():
+    """a batch dim of size 1 with stride 0, as Inductor passes it: cuDNN still gets a channels-last tensor"""
+    if not torch.cuda.is_available():
+        raise unittest.SkipTest("needs CUDA")
+    if torch.__version__ < (2, 4):
+        raise unittest.SkipTest("needs torch.library.custom_op, torch >= 2.4")
+    from returnn.torch.util import conv2d_channels_last as m
+
+    x = torch.randn(1, 23, 7, 3, device="cuda")
+    w = torch.randn(5, 3, 3, 3, device="cuda", requires_grad=True)
+    x_strided = torch.as_strided(x, x.shape, (0,) + x.stride()[1:]).requires_grad_(True)
+    assert x_strided.is_contiguous()
+
+    def _is_channels_last(t: torch.Tensor) -> bool:
+        return t.is_contiguous(memory_format=torch.channels_last) and not t.is_contiguous()
+
+    # the pitfall: on the plain view, the convolution runs in the (batch, channel, height, width) layout
+    assert not _is_channels_last(torch.nn.functional.conv2d(x_strided.permute(0, 3, 1, 2), w, padding=1))
+    view = m._channels_last_view(x_strided)
+    assert view.data_ptr() == x.data_ptr()
+    assert _is_channels_last(torch.nn.functional.conv2d(view, w, padding=1))
+    out = m.conv2d_channels_last(x_strided, w, strides=[3, 1], padding=[1, 1])
+    ref = torch.nn.functional.conv2d(x.permute(0, 3, 1, 2), w, stride=(3, 1), padding=1).permute(0, 2, 3, 1)
+    torch.testing.assert_close(out, ref, rtol=1e-4, atol=1e-4)
+    grads = torch.autograd.grad(out.square().sum(), [x_strided, w])
+    grads_ref = torch.autograd.grad(ref.square().sum(), [w])
+    assert grads[0].shape == x.shape
+    torch.testing.assert_close(grads[1], grads_ref[0], rtol=1e-4, atol=1e-3)
+
+
 def test_ctc_fsa_cache_scoped_to_static_traceable_step():
     """
     The FSA cache serves the aux heads within one step, but never across static traceable steps:

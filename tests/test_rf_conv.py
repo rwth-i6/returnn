@@ -363,6 +363,122 @@ def test_conv1d_depthwise_cuda_triton_path_traced():
         torch.testing.assert_close(g, g_ref)
 
 
+def _conv2d_torch_loss_and_grads(*, device, config_opts, traced=False, dtype="float32", amp=False, **conv_opts):
+    """rf.conv 2-D on (batch, time, feat, in) with torch, returns the output and the grads of x, filter, bias"""
+    import torch
+    from returnn.config import Config, global_config_ctx
+
+    rf.select_backend_torch()
+    n_batch, n_in, n_out = conv_opts.pop("n_batch", 3), conv_opts.pop("n_in", 3), 6
+    batch, time, feat = Dim(n_batch, name="batch"), Dim(23, name="time"), Dim(7, name="feat")
+    in_dim, out_dim = Dim(n_in, name="in"), Dim(n_out, name="out")
+    groups = conv_opts.get("groups") or 1
+    filter_dims = [out_dim, in_dim // groups, Dim(3, name="filter_time"), Dim(3, name="filter_feat")]
+    param_dtype = "float32" if amp else dtype
+    gen = torch.Generator().manual_seed(5)
+    leaves = [
+        torch.randn(shape, generator=gen).to(device, getattr(torch, dtype_)).requires_grad_(True)
+        for shape, dtype_ in (
+            ((n_batch, 23, 7, n_in), dtype),
+            ((n_out, n_in // groups, 3, 3), param_dtype),
+            ((n_out,), param_dtype),
+        )
+    ]
+
+    def _conv(x_raw, filter_raw, bias_raw):
+        x = Tensor("x", dims=[batch, time, feat, in_dim], dtype=dtype, raw_tensor=x_raw)
+        filter_ = Tensor("filter", dims=filter_dims, dtype=param_dtype, raw_tensor=filter_raw)
+        bias = Tensor("bias", dims=[out_dim], dtype=param_dtype, raw_tensor=bias_raw)
+        out, out_spatial_dims = rf.conv(
+            x,
+            in_dim=in_dim,
+            out_dim=out_dim,
+            in_spatial_dims=[time, feat],
+            filter=filter_,
+            filter_size=filter_dims[2:],
+            bias=bias,
+            **conv_opts,
+        )
+        return out.copy_transpose([batch] + list(out_spatial_dims) + [out_dim]).raw_tensor
+
+    with global_config_ctx(Config(config_opts)), torch.autocast(torch.device(device).type, torch.bfloat16, enabled=amp):
+        if traced:
+            from functorch.compile import aot_function, nop
+
+            out = aot_function(_conv, fw_compiler=nop, bw_compiler=nop)(*leaves)
+        else:
+            out = _conv(*leaves)
+        grads = torch.autograd.grad(out.float().square().sum(), leaves)
+    return out.detach(), grads
+
+
+def test_conv2d_torch_channels_last_option_cpu():
+    """the option only acts on CUDA, on other devices the conv is unchanged"""
+    import torch
+
+    opts = dict(device="cpu", padding="same", strides=[3, 1])
+    out_ref, grads_ref = _conv2d_torch_loss_and_grads(config_opts={}, **opts)
+    out, grads = _conv2d_torch_loss_and_grads(config_opts={"torch_conv2d_channels_last": True}, **opts)
+    for value, ref in zip([out] + list(grads), [out_ref] + list(grads_ref)):
+        assert torch.equal(value, ref)
+
+
+def test_conv2d_torch_channels_last_cuda():
+    """config option torch_conv2d_channels_last on CUDA: the op of conv2d_channels_last, values and grads as conv2d"""
+    import unittest
+    from unittest import mock
+    import torch
+
+    if not torch.cuda.is_available():
+        raise unittest.SkipTest("needs CUDA")
+    if torch.__version__ < (2, 4):
+        raise unittest.SkipTest("needs torch.library.custom_op, torch >= 2.4")
+    from returnn.torch.util import conv2d_channels_last
+
+    on = {"torch_conv2d_channels_last": True}
+    with mock.patch.object(
+        conv2d_channels_last, "conv2d_channels_last", wraps=conv2d_channels_last.conv2d_channels_last
+    ) as op:
+        for conv_opts, uses_op in [
+            (dict(padding="same", strides=[3, 1]), True),
+            (dict(padding="same", strides=[3, 1], n_batch=1), True),
+            (dict(padding="same", strides=[3, 1], n_batch=1, traced=True), True),
+            (dict(padding="same", strides=[3, 1], n_batch=0), True),
+            (dict(padding="same", strides=[2, 2], traced=True), True),
+            (dict(padding="same"), True),
+            (dict(padding="valid", strides=2), True),
+            (dict(padding=[2, 0], strides=[1, 2]), True),
+            (dict(padding="same", strides=[3, 1], dtype="bfloat16", amp=True), True),
+            (dict(padding="same", strides=[3, 1], dtype="float32", amp=True, traced=True), True),
+            (dict(padding="same", n_in=1), False),
+            (dict(padding="same", n_in=4, groups=2), False),
+            (dict(padding="valid", dilation_rate=2), False),
+            (dict(padding="same", dtype="float64"), False),
+        ]:
+            ref_opts = dict(conv_opts, traced=False)
+            out_ref, grads_ref = _conv2d_torch_loss_and_grads(device="cuda", config_opts={}, **ref_opts)
+            assert op.call_count == 0, conv_opts
+            out, grads = _conv2d_torch_loss_and_grads(device="cuda", config_opts=on, **conv_opts)
+            # the tracing calls the function more than once
+            assert bool(op.call_count) == uses_op and (op.call_count <= 1 or conv_opts.get("traced")), conv_opts
+            op.reset_mock()
+            assert out.dtype == out_ref.dtype and out.shape == out_ref.shape, conv_opts
+            if conv_opts.get("amp"):
+                # same cuDNN kernels for the output and the input gradient, maybe another one for the weight gradient
+                assert torch.equal(out, out_ref), conv_opts
+                assert torch.equal(grads[0], grads_ref[0]), conv_opts
+                torch.testing.assert_close(
+                    grads[1], grads_ref[1], rtol=0.05, atol=0.05 * float(grads_ref[1].abs().max())
+                )
+                torch.testing.assert_close(
+                    grads[2], grads_ref[2], rtol=0.05, atol=0.05 * float(grads_ref[2].abs().max())
+                )
+            else:
+                for value, ref in zip([out] + list(grads), [out_ref] + list(grads_ref)):
+                    atol = 1e-4 * float(ref.abs().max()) if ref.numel() else 0.0
+                    torch.testing.assert_close(value, ref, rtol=1e-4, atol=atol, msg=str(conv_opts))
+
+
 def test_maxpool1d_padding_valid():
     time_dim = Dim(Tensor("time", [batch_dim], dtype="int32"))
     in_dim = Dim(7, name="in")
