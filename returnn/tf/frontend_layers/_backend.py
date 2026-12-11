@@ -624,8 +624,11 @@ class ReturnnLayersBackend(Backend[Layer]):
         kwargs = {}
         if allow_broadcast_all_sources is not None:
             kwargs["allow_broadcast_all_sources"] = allow_broadcast_all_sources
-        a = rf.convert_to_tensor(a, _backend=cls)
-        b = rf.convert_to_tensor(b, _backend=cls)
+        # a Python scalar gets the dtype of the other operand, as in the other backends
+        a_dtype = a.dtype if isinstance(a, Tensor) else None
+        b_dtype = b.dtype if isinstance(b, Tensor) else None
+        a = rf.convert_to_tensor(a, dtype=a_dtype or b_dtype, _backend=cls)
+        b = rf.convert_to_tensor(b, dtype=b_dtype or a_dtype, _backend=cls)
         return rfl.make_layer({"class": "compare", "from": [a, b], "kind": kind, **kwargs}, name=kind)
 
     @classmethod
