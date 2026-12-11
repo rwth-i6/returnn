@@ -3825,6 +3825,12 @@ def test_torch_engine_cuda_graph_compile_train_default_warmup():
     _run_cuda_graph_train(compile_=True, warmup_steps=None)
 
 
+def test_torch_engine_cuda_graph_compile_partitioned_train():
+    """as :func:`test_torch_engine_cuda_graph_compile_train_default_warmup` with "partitioned":
+    separate fw and bwd graphs, the autograd backward runs in the capture"""
+    _run_cuda_graph_train(compile_=True, warmup_steps=None, graph_opts={"partitioned": True})
+
+
 def _inductor_disk_cache_counters() -> Tuple[int, int, int]:
     """
     :return: misses, hits, bypasses of Inductor's on-disk caches (FX graph cache + AOT autograd cache) in this process
