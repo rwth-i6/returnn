@@ -958,8 +958,8 @@ def _graph_capture_looped_step(*, feat: int, graph_opts: Dict[str, Any]):
     model = _Model()
     pt_model = rf_module_to_pt_module(model).to("cuda")
 
-    def _run_step(extern_data: TensorDict, *, step: Tensor):
-        rf.init_train_step_run_ctx(train_flag=True, step=step)
+    def _run_step(extern_data: TensorDict, *, train_flag: bool, step: Tensor):
+        rf.init_train_step_run_ctx(train_flag=train_flag, step=step)
         with rf.set_default_device_ctx("cuda"):
             out = model(extern_data["data"])
             rf.reduce_sum(out * out, axis=out.dims).mark_as_loss("loss")
