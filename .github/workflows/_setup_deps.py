@@ -61,6 +61,7 @@ def main():
         pip_install("--upgrade", "pip", "setuptools", "wheel")
         pip_install("--upgrade", "pytest")
         pip_install("--upgrade", "psutil")  # for some tests
+        _run("sudo", "apt-get", "update")  # the package index of the runner image can be outdated
         _run("sudo", "apt-get", "install", "-y", "libsndfile1")  # soundfile, librosa, ESPnet
         pip_install("--upgrade", "dm-tree", "h5py")
         if args.espnet and not args.espnet_no_deps:
@@ -130,7 +131,6 @@ def main():
             assert args.hf_datasets.lower() in ["yes", "1", "true"], (
                 f"Invalid value for --hf-datasets: {args.hf_datasets}"
             )
-            _run("sudo", "apt-get", "update")
             _run("sudo", "apt-get", "install", "-y", "ffmpeg")  # for torchcodec
             # For HF datasets. torchcodec >= 0.12 works with any PyTorch >= 2.11, older ones need one PyTorch version.
             pip_install("torchcodec" if torch_version >= (2, 11) else "torchcodec==0.7")
