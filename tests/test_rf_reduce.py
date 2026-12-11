@@ -200,7 +200,8 @@ def test_reduce_max_min_multiple_axes_partial():
     time_dim = Dim(Tensor("time", [batch_dim_], dtype="int32", raw_tensor=torch.tensor(lens, dtype=torch.int32)))
     feat_dim = Dim(4, name="feat")
     x_raw = torch.randn(2, 3, 4, generator=torch.Generator().manual_seed(42))
-    x_raw[1, 1:] = 100.0  # padding, must be ignored by the max
+    x_raw[1, 1] = 100.0  # padding, must be ignored by the max
+    x_raw[1, 2] = -100.0  # padding, must be ignored by the min
     x = rf.convert_to_tensor(x_raw, dims=[batch_dim_, time_dim, feat_dim])
     for func, ref_func in [(rf.reduce_max, torch.amax), (rf.reduce_min, torch.amin)]:
         y = func(x, axis=[time_dim, feat_dim])
