@@ -666,9 +666,10 @@ def test_max_pool1d_two_batch_dims_empty_time():
     assert tuple(y.raw_tensor.shape) == (2, 3, 0, 7)
 
 
-def _avg_pool1d_seqs(seqs, **kwargs):
-    """avg pool over a padded batch of the given seqs (lists of floats), :return: per-seq outputs"""
+def _avg_pool1d_seqs(seqs, *, use_packed: bool = False, **kwargs):
+    """avg pool over a padded or packed batch of the given seqs (lists of floats), :return: per-seq outputs"""
     import torch
+    from returnn.frontend import _packed_backend as packed
 
     rf.select_backend_torch()
     batch_dim_ = Dim(len(seqs), name="batch")
@@ -680,8 +681,11 @@ def _avg_pool1d_seqs(seqs, **kwargs):
     for i, s in enumerate(seqs):
         raw[i, : len(s)] = torch.tensor(s)
     x = rf.convert_to_tensor(raw, dims=[batch_dim_, time_dim])
+    if use_packed:
+        x = packed.pack(x)
     y, out_spatial_dim = rf.pool1d(x, mode="avg", in_spatial_dim=time_dim, **kwargs)
-    y_raw = y.copy_compatible_to_dims_raw([batch_dim_, out_spatial_dim])
+    assert packed.is_packed(y) == use_packed
+    y_raw = packed.unpack(y).copy_compatible_to_dims_raw([batch_dim_, out_spatial_dim])
     out_lens = out_spatial_dim.dyn_size_ext.raw_tensor.tolist()
     return [y_raw[i, : out_lens[i]].tolist() for i in range(len(seqs))]
 
@@ -690,13 +694,32 @@ def test_avg_pool1d_padded_frames_not_counted():
     # With a longer seq in the batch, the padded frames of the shorter seq must not be counted for the mean.
     short_seq = [1.0, 2.0, 3.0]
     long_seq = [5.0] * 7
-    for kwargs, expected in [
-        (dict(pool_size=3, strides=1, padding="same"), [1.5, 2.0, 2.5]),
-        (dict(pool_size=3, strides=2, padding="same"), [1.5, 2.5]),
-        (dict(pool_size=4, strides=3, padding="same"), [2.0]),  # consistent same padding: pad 1 left, 2 right
+    for kwargs, expected, expected_long in [
+        (dict(pool_size=3, strides=1, padding="same"), [1.5, 2.0, 2.5], [5.0] * 7),
+        (dict(pool_size=3, strides=2, padding="same"), [1.5, 2.5], [5.0] * 4),
+        (dict(pool_size=4, strides=3, padding="same"), [2.0], [5.0] * 3),  # pad 1 left, 2 right
+        (dict(pool_size=3, strides=1, padding=1), [1.5, 2.0, 2.5], [5.0] * 7),
+        (dict(pool_size=3, strides=1, padding="valid"), [2.0], [5.0] * 5),
     ]:
-        (single,) = _avg_pool1d_seqs([short_seq], **kwargs)
-        batched, _ = _avg_pool1d_seqs([short_seq, long_seq], **kwargs)
-        print(kwargs, "single:", single, "batched:", batched)
-        numpy.testing.assert_allclose(single, expected, rtol=1e-5)
-        numpy.testing.assert_allclose(batched, expected, rtol=1e-5)
+        for use_packed in [False, True]:
+            (single,) = _avg_pool1d_seqs([short_seq], use_packed=use_packed, **kwargs)
+            batched, batched_long = _avg_pool1d_seqs([short_seq, long_seq], use_packed=use_packed, **kwargs)
+            print(kwargs, "packed:", use_packed, "single:", single, "batched:", batched, batched_long)
+            numpy.testing.assert_allclose(single, expected, rtol=1e-5)
+            numpy.testing.assert_allclose(batched, expected, rtol=1e-5)
+            numpy.testing.assert_allclose(batched_long, expected_long, rtol=1e-5)
+
+
+def test_avg_pool1d_source_without_batch_dim():
+    # The seq lens have a batch dim which the source does not have: nothing to mask, no batch dim added.
+    import torch
+
+    rf.select_backend_torch()
+    batch_dim_ = Dim(2, name="batch")
+    time_dim = Dim(
+        Tensor("time", [batch_dim_], dtype="int32", raw_tensor=torch.tensor([2, 3], dtype=torch.int32)), name="time"
+    )
+    x = rf.convert_to_tensor(torch.tensor([1.0, 2.0, 3.0]), dims=[time_dim])
+    y, out_spatial_dim = rf.pool1d(x, mode="avg", pool_size=3, strides=1, padding="same", in_spatial_dim=time_dim)
+    assert y.dims == (out_spatial_dim,)
+    numpy.testing.assert_allclose(y.raw_tensor.numpy(), [1.5, 2.0, 2.5], rtol=1e-5)

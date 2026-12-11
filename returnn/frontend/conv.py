@@ -525,7 +525,7 @@ def pool(
         (Also see :func:`use_mask_default`).
         For avg-pooling, with behavior version >=40
         (or global config option ``rf_avg_pool_exclude_padding``),
-        the padded frames (and any padding added for ``padding="same"``)
+        the padded frames (and any padding added via ``padding``)
         are also not counted in the divisor, i.e. the result is the mean over the valid frames of the window,
         independent of the other seqs in the batch.
         See :func:`_should_use_avg_pool_exclude_padding`.
@@ -552,27 +552,30 @@ def pool(
         strides = [strides] * nd
     assert isinstance(strides, (list, tuple)) and len(strides) == nd and all(isinstance(s, int) for s in strides)
 
-    avg_exclude_padding = mode == "avg" and _should_use_avg_pool_exclude_padding()
-    # For avg-pooling: 1 for the valid frames, 0 for the padding, to count the valid frames of each window.
-    avg_valid_frames: Optional[Tensor] = None
-
     if any(in_spatial_dim.need_masking() for in_spatial_dim in in_spatial_dims):
         if use_mask is None:
             use_mask = rf.use_mask_default(default=True, default_false_for_behavior_version_up_to=22, func_name="pool")
         if use_mask:
             source = source.copy_masked({"max": float("-inf"), "avg": 0}[mode], dims=in_spatial_dims)
-            if avg_exclude_padding:
-                avg_valid_frames = rf.where(
-                    rf.sequence_mask(in_spatial_dims, device=source.device),
-                    rf.ones(in_spatial_dims, dtype=source.dtype, device=source.device),
-                    0.0,
-                    allow_broadcast_all_sources=True,
-                )
     else:
         use_mask = False
 
+    # For avg-pooling: 1 for the valid frames, 0 for the padding, same dims and storage layout as source.
+    avg_valid_frames: Optional[Tensor] = None
+    if mode == "avg" and (use_mask or padding != "valid") and _should_use_avg_pool_exclude_padding():
+        avg_valid_frames = rf.ones_like(source)
+        if use_mask:
+            avg_valid_frames = avg_valid_frames.copy_masked(0, dims=in_spatial_dims)
+
     if padding == "same" and _any_is_non_default(strides, default=1) and _should_use_consistent_same_padding():
-        source_in_spatial_dims = in_spatial_dims
+        if avg_valid_frames is not None:
+            avg_valid_frames, _, _ = _consistent_same_padding(
+                avg_valid_frames,
+                in_spatial_dims=in_spatial_dims,
+                filter_size=pool_size,
+                dilation_rate=dilation_rate,
+                pad_value=0,
+            )
         source, in_spatial_dims, padding = _consistent_same_padding(
             source,
             in_spatial_dims=in_spatial_dims,
@@ -580,25 +583,8 @@ def pool(
             dilation_rate=dilation_rate,
             pad_value={"max": float("-inf"), "avg": 0}[mode],
         )
-        if avg_exclude_padding and list(in_spatial_dims) != list(source_in_spatial_dims):
-            # The padding was added explicitly (zeros), so the backend would count it. Pad the counts the same way.
-            if avg_valid_frames is None:
-                avg_valid_frames = rf.ones(source_in_spatial_dims, dtype=source.dtype, device=source.device)
-            avg_valid_frames, _ = rf.pad(
-                avg_valid_frames,
-                axes=source_in_spatial_dims,
-                padding=[
-                    ((s - 1) * d // 2, (s - 1) * d - (s - 1) * d // 2)
-                    for s, d in zip(pool_size, _make_sequence(dilation_rate or 1, nd=nd))
-                ],
-                value=0,
-                handle_dynamic_dims=False,
-                out_dims=in_spatial_dims,
-            )
 
-    # noinspection PyProtectedMember
-    out, out_spatial_dims = source._raw_backend.pool(
-        source=source,
+    pool_kwargs = dict(
         mode=mode,
         pool_size=pool_size,
         padding=padding,
@@ -607,26 +593,13 @@ def pool(
         in_spatial_dims=in_spatial_dims,
         out_spatial_dims=out_spatial_dims,
     )
+    # noinspection PyProtectedMember
+    out, out_spatial_dims = source._raw_backend.pool(source=source, **pool_kwargs)
     if avg_valid_frames is not None:
-        # The backend divides the window sum by the number of non-padded frames of the (padded) input,
-        # i.e. it also counts the padded frames of shorter seqs.
-        # Pooling the valid-frames indicator the same way gives the fraction of valid frames,
-        # and the ratio is the mean over only the valid frames.
+        # Same call as for source, so the backend uses the same divisor per window, which cancels out.
         # noinspection PyProtectedMember
-        valid_frac, _ = avg_valid_frames._raw_backend.pool(
-            source=avg_valid_frames,
-            mode=mode,
-            pool_size=pool_size,
-            padding=padding,
-            dilation_rate=dilation_rate,
-            strides=strides,
-            in_spatial_dims=in_spatial_dims,
-            out_spatial_dims=out_spatial_dims,
-        )
-        has_valid = valid_frac > 0
-        out = rf.where(has_valid, out / rf.where(has_valid, valid_frac, 1.0), 0.0)
-        if use_mask:
-            out = out.copy_masked(0, dims=out_spatial_dims)
+        valid_frac, _ = avg_valid_frames._raw_backend.pool(source=avg_valid_frames, **pool_kwargs)
+        out = out / rf.where(valid_frac > 0, valid_frac, 1.0)
     if use_mask and mode == "max":
         # We masked with -inf for max-pooling to get correct pooling at the boundaries.
         # However, the resulting tensor might have -inf in it, and it is better to mask it out.
