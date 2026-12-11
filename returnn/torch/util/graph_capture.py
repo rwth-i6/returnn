@@ -679,6 +679,9 @@ class GraphCapturedTrainStep:
             (), float("nan"), dtype=getattr(torch, self._epoch_continuous_t.dtype), device=self._device
         )
         self._epoch_continuous_t.raw_tensor = self._epoch_continuous_buf
+        # the scalar graph inputs and their static buffers, see _compiled_call_args
+        self._scalar_ts = [self._step_t, self._epoch_t, self._epoch_continuous_t]
+        self._scalar_bufs = [t.raw_tensor for t in self._scalar_ts]
 
         self._eager_stream = torch.cuda.Stream()
         self._graph: Optional[torch.cuda.CUDAGraph] = None
@@ -1292,22 +1295,21 @@ class GraphCapturedTrainStep:
                 bufs = all_raws[n_params:]
                 data_ph = bufs[: len(data_keys)]
                 lens_ph = bufs[len(data_keys) : len(data_keys) + len(lens_keys)]
-                saved = (dict(self._data_bufs), dict(self._lens_bufs), self._step_t.raw_tensor)
-                saved_epoch = (self._epoch_t.raw_tensor, self._epoch_continuous_t.raw_tensor)
+                scalar_ph = bufs[len(data_keys) + len(lens_keys) :]
+                saved = (dict(self._data_bufs), dict(self._lens_bufs), [t.raw_tensor for t in self._scalar_ts])
                 try:
                     for k, t in zip(data_keys, data_ph):
                         self._data_bufs[k] = t
                     for k, t in zip(lens_keys, lens_ph):
                         self._lens_bufs[k] = t
-                    self._step_t.raw_tensor = bufs[-3]
-                    self._epoch_t.raw_tensor = bufs[-2]
-                    self._epoch_continuous_t.raw_tensor = bufs[-1]
+                    for scalar_t, t in zip(self._scalar_ts, scalar_ph):
+                        scalar_t.raw_tensor = t
                     return step_core(all_raws[:n_params])
                 finally:
                     self._data_bufs.update(saved[0])
                     self._lens_bufs.update(saved[1])
-                    self._step_t.raw_tensor = saved[2]
-                    self._epoch_t.raw_tensor, self._epoch_continuous_t.raw_tensor = saved_epoch
+                    for scalar_t, t in zip(self._scalar_ts, saved[2]):
+                        scalar_t.raw_tensor = t
 
             return aot_function(
                 step_core_buf_inputs,
@@ -1316,7 +1318,7 @@ class GraphCapturedTrainStep:
                 partition_fn=partition_fn,
                 decompositions=select_decomp_table(),
                 # all inputs: static shapes also with the shape env of inductor_disk_cache_ctx
-                num_params_buffers=n_params + len(data_keys) + len(lens_keys) + 3,
+                num_params_buffers=n_params + len(data_keys) + len(lens_keys) + len(self._scalar_ts),
             )
         # default mode: step_core computes the grads itself, one inference-style graph,
         # never fw/bwd-partitioned (partition_fn / activation_memory_budget do not apply;
@@ -1336,28 +1338,27 @@ class GraphCapturedTrainStep:
                 bufs = all_raws[n_params:]
                 data_ph = bufs[: len(data_keys)]
                 lens_ph = bufs[len(data_keys) : len(data_keys) + len(lens_keys)]
-                saved = (dict(self._data_bufs), dict(self._lens_bufs), self._step_t.raw_tensor)
-                saved_epoch = (self._epoch_t.raw_tensor, self._epoch_continuous_t.raw_tensor)
+                scalar_ph = bufs[len(data_keys) + len(lens_keys) :]
+                saved = (dict(self._data_bufs), dict(self._lens_bufs), [t.raw_tensor for t in self._scalar_ts])
                 try:
                     for k, t in zip(data_keys, data_ph):
                         self._data_bufs[k] = t
                     for k, t in zip(lens_keys, lens_ph):
                         self._lens_bufs[k] = t
-                    self._step_t.raw_tensor = bufs[-3]
-                    self._epoch_t.raw_tensor = bufs[-2]
-                    self._epoch_continuous_t.raw_tensor = bufs[-1]
+                    for scalar_t, t in zip(self._scalar_ts, scalar_ph):
+                        scalar_t.raw_tensor = t
                     return step_core(all_raws[:n_params])
                 finally:
                     self._data_bufs.update(saved[0])
                     self._lens_bufs.update(saved[1])
-                    self._step_t.raw_tensor = saved[2]
-                    self._epoch_t.raw_tensor, self._epoch_continuous_t.raw_tensor = saved_epoch
+                    for scalar_t, t in zip(self._scalar_ts, saved[2]):
+                        scalar_t.raw_tensor = t
 
             return aot_function(
                 step_core_buf_inputs_v212,
                 fw_compiler=backend,
                 # all inputs: static shapes also with the shape env of inductor_disk_cache_ctx
-                num_params_buffers=n_params + len(data_keys) + len(lens_keys) + 3,
+                num_params_buffers=n_params + len(data_keys) + len(lens_keys) + len(self._scalar_ts),
             )
         return aot_function(step_core, fw_compiler=backend)
 
@@ -1376,7 +1377,7 @@ class GraphCapturedTrainStep:
             list(raws)
             + [self._data_bufs[k] for k in data_keys]
             + [self._lens_bufs[k] for k in lens_keys]
-            + [self._step_buf, self._epoch_buf, self._epoch_continuous_buf]
+            + self._scalar_bufs
         )
 
     def _ensure_compiled(self) -> Callable[[List[torch.Tensor]], tuple]:
