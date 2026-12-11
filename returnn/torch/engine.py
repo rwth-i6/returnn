@@ -371,12 +371,13 @@ class Engine(EngineBase):
                 float_dtype=self._default_float_dtype,
                 params=list(self._pt_model.parameters()),
                 run_step=(
-                    lambda extern_data_, *, step, epoch, func=None, **func_kwargs: self._run_step(
+                    lambda extern_data_, *, step, epoch, epoch_continuous, func=None, **func_kwargs: self._run_step(
                         extern_data_,
                         train_flag=True,
                         train_func=True,
                         step=step,
                         epoch=epoch,
+                        epoch_continuous=epoch_continuous,
                         func=func,
                         func_kwargs=func_kwargs,
                     )
@@ -688,7 +689,8 @@ class Engine(EngineBase):
                         float_dtype=self._default_float_dtype,
                         with_eval_targets=True,
                     )
-                    self._run_step(extern_data, train_flag=True, train_func=True)
+                    # the refresh follows the training of the epoch
+                    self._run_step(extern_data, train_flag=True, train_func=True, epoch_continuous=float(self.epoch))
         finally:
             del data_iter, data_loader
             if own_dataset:
@@ -850,7 +852,12 @@ class Engine(EngineBase):
                     step_extern_data = info["extern_data"]
 
                     def _debug_func() -> torch.Tensor:
-                        self._run_step(step_extern_data, train_flag=True, train_func=True)
+                        self._run_step(
+                            step_extern_data,
+                            train_flag=True,
+                            train_func=True,
+                            epoch_continuous=info["epoch_continuous"],
+                        )
                         loss = rf.get_run_ctx().total_loss()
                         assert isinstance(loss, Tensor)
                         return loss.raw_tensor
@@ -954,7 +961,10 @@ class Engine(EngineBase):
                     # (see returnn.torch.util.graph_capture; created in init_train_from_config)
                     extern_data = None
                     train_ctx = self._graph_capture.run_train_step(
-                        extern_data_raw, global_train_step=self.global_train_step, epoch=self.epoch
+                        extern_data_raw,
+                        global_train_step=self.global_train_step,
+                        epoch=self.epoch,
+                        epoch_continuous=epoch_continuous,
                     )
                     total_loss = None
                 else:
@@ -965,7 +975,7 @@ class Engine(EngineBase):
                         float_dtype=self._default_float_dtype,
                         with_eval_targets=True,
                     )
-                    self._run_step(extern_data, train_flag=True, train_func=True)
+                    self._run_step(extern_data, train_flag=True, train_func=True, epoch_continuous=epoch_continuous)
                     train_ctx = rf.get_run_ctx()
                     total_loss = train_ctx.total_loss()
 
@@ -1022,6 +1032,7 @@ class Engine(EngineBase):
                     "global_train_step": self.global_train_step,
                     "learning_rate": self._updater.get_effective_learning_rate(),
                     "complete_frac": complete_frac,
+                    "epoch_continuous": epoch_continuous,
                     "num_seqs": num_seqs,
                     "extern_data": extern_data,
                     "batch_size_info": (
@@ -1276,7 +1287,10 @@ class Engine(EngineBase):
                     # Not through the DDP wrapper when split over the ranks:
                     # eval needs no gradient sync, and any collective in a step would hang,
                     # as the ranks run different numbers of steps.
-                    self._run_step(extern_data, train_func=True, _inside_wrapped=on_all_ranks)
+                    # The eval follows the training of the epoch.
+                    self._run_step(
+                        extern_data, train_func=True, epoch_continuous=float(self.epoch), _inside_wrapped=on_all_ranks
+                    )
                     step_end_time = time.monotonic()
 
                     train_ctx = rf.get_run_ctx()
@@ -1622,6 +1636,7 @@ class Engine(EngineBase):
         train_func: bool,
         step: Optional[Union[int, Tensor]] = None,
         epoch: Optional[Union[int, Tensor]] = None,
+        epoch_continuous: Optional[Union[float, Tensor]] = None,
         _inside_wrapped: bool = False,
         func: Optional[Callable] = None,
         func_kwargs: Optional[Dict[str, Any]] = None,
@@ -1633,6 +1648,7 @@ class Engine(EngineBase):
         :param step: override for the run-ctx global train step
             (e.g. a device tensor under CUDA-graph capture, see :mod:`returnn.torch.util.graph_capture`)
         :param epoch: override for the run-ctx epoch, like ``step``
+        :param epoch_continuous: the run-ctx continuous epoch for the train step func, None if not known
         :param _inside_wrapped: internal, for the DDP-wrapped module call
         :param func: a function to run instead of the configured step function, under the same run ctx,
             e.g. one segment of a train step (see ``torch_cuda_graph`` "segmented")
@@ -1641,7 +1657,9 @@ class Engine(EngineBase):
             the outputs and losses are written to the run context (:func:`rf.get_run_ctx`).
         """
         if self._ddp_pt_model is not None and not _inside_wrapped:
-            self._ddp_pt_model(extern_data=extern_data, train_flag=train_flag, train_func=train_func)
+            self._ddp_pt_model(
+                extern_data=extern_data, train_flag=train_flag, train_func=train_func, epoch_continuous=epoch_continuous
+            )
             return None
 
         if step is None:
@@ -1651,7 +1669,7 @@ class Engine(EngineBase):
         if train_func:
             assert self._train_step_func is not None
             f = self._train_step_func
-            rf.init_train_step_run_ctx(train_flag=train_flag, step=step, epoch=epoch)
+            rf.init_train_step_run_ctx(train_flag=train_flag, step=step, epoch=epoch, epoch_continuous=epoch_continuous)
         else:
             assert self._forward_step_func is not None, "define forward_step in the config"
             f = self._forward_step_func

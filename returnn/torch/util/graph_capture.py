@@ -48,7 +48,8 @@ Requirements (asserted):
 - Every batch must fit the declared bounds (asserted per step).
 
 Mechanics: the only graph inputs are static buffers
-(per key a capacity-padded data buffer and a device seq-lens buffer, plus a step and an epoch scalar);
+(per key a capacity-padded data buffer and a device seq-lens buffer,
+plus a step, an epoch and a continuous epoch scalar);
 per step the batch is copied in and the graph replayed.
 The extern data is rebuilt around these buffers with the template dims reset,
 so the whole layout chain computes in-graph from the lens buffers
@@ -663,7 +664,8 @@ class GraphCapturedTrainStep:
         :param device:
         :param float_dtype:
         :param params: all model parameters; .grad becomes static buffers, zeroed in-graph
-        :param run_step: ``run_step(extern_data, step=step_tensor, epoch=epoch_tensor, func=None, **func_kwargs)``,
+        :param run_step: ``run_step(extern_data, step=step_tensor, epoch=epoch_tensor,
+            epoch_continuous=epoch_continuous_tensor, func=None, **func_kwargs)``,
             runs the user train step function (or ``func`` in its place, with the extra kwargs)
             under a train run ctx and returns what it returns
         :param post_step: grad clip + optimizer step, captured in-graph
@@ -732,6 +734,7 @@ class GraphCapturedTrainStep:
         self._graph_bw: Optional[torch.cuda.CUDAGraph] = None
         self._global_train_step = 0
         self._epoch = 1
+        self._epoch_continuous: Optional[float] = None
         self._boundary_spec: Optional[list] = None
         self._boundary_outs: List[torch.Tensor] = []
         self._boundary_grad_bufs: Dict[int, torch.Tensor] = {}
@@ -816,6 +819,12 @@ class GraphCapturedTrainStep:
         self._epoch_buf = torch.zeros((), dtype=torch.int64, device=self._device)
         self._epoch_t = Tensor("epoch", dims=(), dtype="int64")
         self._epoch_t.raw_tensor = self._epoch_buf
+        # NaN while the continuous epoch is not known
+        self._epoch_continuous_t = Tensor("epoch_continuous", dims=(), dtype=rf.get_default_float_dtype())
+        self._epoch_continuous_buf = torch.full(
+            (), float("nan"), dtype=getattr(torch, self._epoch_continuous_t.dtype), device=self._device
+        )
+        self._epoch_continuous_t.raw_tensor = self._epoch_continuous_buf
 
         self._eager_stream = torch.cuda.Stream()
         self._graph: Optional[torch.cuda.CUDAGraph] = None
@@ -1127,7 +1136,9 @@ class GraphCapturedTrainStep:
             p.grad.zero_()  # in-graph
         with rf.set_static_traceable_ctx():
             extern_data = self._build_extern_data()
-            self._run_step(extern_data, step=self._step_t, epoch=self._epoch_t)
+            self._run_step(
+                extern_data, step=self._step_t, epoch=self._epoch_t, epoch_continuous=self._epoch_continuous_t
+            )
             ctx = rf.get_run_ctx()
             total_loss = ctx.total_loss()
             self._reduce_all_losses(ctx)
@@ -1154,7 +1165,12 @@ class GraphCapturedTrainStep:
         init_optimizer_state(opt)
 
     def _warmup_step_dynamic(
-        self, extern_data_raw: Dict[str, Union[torch.Tensor, numpy.ndarray]], *, global_train_step: int, epoch: int
+        self,
+        extern_data_raw: Dict[str, Union[torch.Tensor, numpy.ndarray]],
+        *,
+        global_train_step: int,
+        epoch: int,
+        epoch_continuous: Optional[float],
     ) -> RunCtx:
         """
         One eager warmup step at the batch's actual shapes:
@@ -1183,9 +1199,9 @@ class GraphCapturedTrainStep:
             )
             for p in self._grad_params:
                 p.grad.zero_()
-            # plain int step and epoch, like the normal eager engine path
+            # plain step and epoch values, like the normal eager engine path
             # (the device step tensor would mix devices with the cpu-resident dyn sizes here)
-            self._run_step(extern_data, step=global_train_step, epoch=epoch)
+            self._run_step(extern_data, step=global_train_step, epoch=epoch, epoch_continuous=epoch_continuous)
             ctx = rf.get_run_ctx()
             total_loss = ctx.total_loss()
             self._reduce_all_losses(ctx)
@@ -1243,7 +1259,12 @@ class GraphCapturedTrainStep:
             try:
                 with rf.set_static_traceable_ctx():
                     extern_data = self._build_extern_data()
-                    self._run_step(extern_data, step=self._step_t, epoch=self._epoch_t)
+                    self._run_step(
+                        extern_data,
+                        step=self._step_t,
+                        epoch=self._epoch_t,
+                        epoch_continuous=self._epoch_continuous_t,
+                    )
                     ctx = rf.get_run_ctx()
                     total = ctx.total_loss()
                     loss_meta = []
@@ -1346,7 +1367,7 @@ class GraphCapturedTrainStep:
                 data_ph = bufs[: len(data_keys)]
                 lens_ph = bufs[len(data_keys) : len(data_keys) + len(lens_keys)]
                 saved = (dict(self._data_bufs), dict(self._lens_bufs), self._step_t.raw_tensor, self._batch_size_buf)
-                saved_epoch = self._epoch_t.raw_tensor
+                saved_epoch = (self._epoch_t.raw_tensor, self._epoch_continuous_t.raw_tensor)
                 try:
                     for k, t in zip(data_keys, data_ph):
                         self._data_bufs[k] = t
@@ -1354,6 +1375,7 @@ class GraphCapturedTrainStep:
                         self._lens_bufs[k] = t
                     self._step_t.raw_tensor = bufs[len(data_keys) + len(lens_keys)]
                     self._epoch_t.raw_tensor = bufs[len(data_keys) + len(lens_keys) + 1]
+                    self._epoch_continuous_t.raw_tensor = bufs[len(data_keys) + len(lens_keys) + 2]
                     if self._batch_size_buf is not None:
                         self._batch_size_buf = bufs[-1]
                     return step_core(all_raws[:n_params])
@@ -1361,7 +1383,7 @@ class GraphCapturedTrainStep:
                     self._data_bufs.update(saved[0])
                     self._lens_bufs.update(saved[1])
                     self._step_t.raw_tensor = saved[2]
-                    self._epoch_t.raw_tensor = saved_epoch
+                    self._epoch_t.raw_tensor, self._epoch_continuous_t.raw_tensor = saved_epoch
                     self._batch_size_buf = saved[3]
 
             return aot_function(step_core_buf_inputs_v212, fw_compiler=backend)
@@ -1466,7 +1488,7 @@ class GraphCapturedTrainStep:
         # noinspection PyProtectedMember
         from torch._inductor.decomposition import select_decomp_table
 
-        # data/lens buffers + step and epoch tensors as explicit trace inputs (see _compiled_call_args)
+        # data/lens buffers + step and both epoch tensors as explicit trace inputs (see _compiled_call_args)
         data_keys = sorted(self._data_bufs)
         lens_keys = sorted(self._lens_bufs)
         self._partitioned_buf_keys = (data_keys, lens_keys)
@@ -1477,7 +1499,7 @@ class GraphCapturedTrainStep:
             data_ph = bufs[: len(data_keys)]
             lens_ph = bufs[len(data_keys) : len(data_keys) + len(lens_keys)]
             saved = (dict(self._data_bufs), dict(self._lens_bufs), self._step_t.raw_tensor, self._batch_size_buf)
-            saved_epoch = self._epoch_t.raw_tensor
+            saved_epoch = (self._epoch_t.raw_tensor, self._epoch_continuous_t.raw_tensor)
             try:
                 for k, t in zip(data_keys, data_ph):
                     self._data_bufs[k] = t
@@ -1485,6 +1507,7 @@ class GraphCapturedTrainStep:
                     self._lens_bufs[k] = t
                 self._step_t.raw_tensor = bufs[len(data_keys) + len(lens_keys)]
                 self._epoch_t.raw_tensor = bufs[len(data_keys) + len(lens_keys) + 1]
+                self._epoch_continuous_t.raw_tensor = bufs[len(data_keys) + len(lens_keys) + 2]
                 if self._batch_size_buf is not None:
                     self._batch_size_buf = bufs[-1]
                 return core(all_raws[:n_params])
@@ -1492,7 +1515,7 @@ class GraphCapturedTrainStep:
                 self._data_bufs.update(saved[0])
                 self._lens_bufs.update(saved[1])
                 self._step_t.raw_tensor = saved[2]
-                self._epoch_t.raw_tensor = saved_epoch
+                self._epoch_t.raw_tensor, self._epoch_continuous_t.raw_tensor = saved_epoch
                 self._batch_size_buf = saved[3]
 
         return aot_function(
@@ -1527,7 +1550,11 @@ class GraphCapturedTrainStep:
                 with rf.set_static_traceable_ctx():
                     extern_data = self._build_extern_data()
                     values = self._run_step(
-                        extern_data, step=self._step_t, epoch=self._epoch_t, func=self._segments[0]
+                        extern_data,
+                        step=self._step_t,
+                        epoch=self._epoch_t,
+                        epoch_continuous=self._epoch_continuous_t,
+                        func=self._segments[0],
                     )
                     ctx = rf.get_run_ctx()
                     outs = []
@@ -1566,7 +1593,7 @@ class GraphCapturedTrainStep:
     def _compiled_call_args(self, raws: List[torch.Tensor]) -> List[torch.Tensor]:
         """
         The compiled step's runtime inputs: the param raws, plus (partitioned mode,
-        or torch >= 2.12) the data/lens buffers, the step and epoch tensors
+        or torch >= 2.12) the data/lens buffers, the step and both epoch tensors
         and the batch size buffer (mask_padding_seqs).
         Those are closure state of step_core,
         which would otherwise be baked and constant-folded
@@ -1579,7 +1606,7 @@ class GraphCapturedTrainStep:
             list(raws)
             + [self._data_bufs[k] for k in data_keys]
             + [self._lens_bufs[k] for k in lens_keys]
-            + [self._step_buf, self._epoch_buf]
+            + [self._step_buf, self._epoch_buf, self._epoch_continuous_buf]
             + ([self._batch_size_buf] if self._batch_size_buf is not None else [])
         )
 
@@ -1667,7 +1694,13 @@ class GraphCapturedTrainStep:
         Result-facing run ctx: scalar losses wrapping the compiled outputs
         (stable graph outputs under capture, refreshed in place by each replay).
         """
-        ctx = RunCtx(stage="train_step", train_flag=True, step=self._step_t, epoch=self._epoch_t)
+        ctx = RunCtx(
+            stage="train_step",
+            train_flag=True,
+            step=self._step_t,
+            epoch=self._epoch_t,
+            epoch_continuous=self._epoch_continuous_t,
+        )
         # partitioned and segmented mode: outs[0] is the differentiable total, the loss outputs follow
         i = 1 if (self._partitioned or self._segmented) else 0
         for name, loss_traced, inv_is_tensor, inv_static in self._compiled_loss_meta:
@@ -1747,7 +1780,13 @@ class GraphCapturedTrainStep:
             p.grad.zero_()
         with rf.set_static_traceable_ctx():
             extern_data = self._build_extern_data()
-            values = self._run_step(extern_data, step=self._step_t, epoch=self._epoch_t, func=self._segments[0])
+            values = self._run_step(
+                extern_data,
+                step=self._step_t,
+                epoch=self._epoch_t,
+                epoch_continuous=self._epoch_continuous_t,
+                func=self._segments[0],
+            )
             ctx = rf.get_run_ctx()
             self._reduce_all_losses(ctx)
             total = ctx.total_loss() if ctx.losses else None
@@ -1783,7 +1822,14 @@ class GraphCapturedTrainStep:
             self._batch_dim.reset_eager()
             self._batch_dim.dyn_size_ext.raw_tensor = self._batch_size_buf
         values = _unflatten_boundary(self._boundary_spec, leaves, batch_dim=self._batch_dim)
-        self._run_step(None, step=self._global_train_step, epoch=self._epoch, func=self._segments[1], **values)
+        self._run_step(
+            None,
+            step=self._global_train_step,
+            epoch=self._epoch,
+            epoch_continuous=self._epoch_continuous,
+            func=self._segments[1],
+            **values,
+        )
         ctx = rf.get_run_ctx()
         total = ctx.total_loss() if ctx.losses else None
         if isinstance(total, Tensor):
@@ -1829,7 +1875,13 @@ class GraphCapturedTrainStep:
         """
         both = set(self._ctx.losses) & set(eager_ctx.losses)
         assert not both, f"torch_cuda_graph segmented: both segments mark the losses {sorted(both)}"
-        ctx = RunCtx(stage="train_step", train_flag=True, step=self._step_t, epoch=self._epoch_t)
+        ctx = RunCtx(
+            stage="train_step",
+            train_flag=True,
+            step=self._step_t,
+            epoch=self._epoch_t,
+            epoch_continuous=self._epoch_continuous_t,
+        )
         ctx.losses.update(self._ctx.losses)
         ctx.losses.update(eager_ctx.losses)
         return ctx
@@ -1891,13 +1943,22 @@ class GraphCapturedTrainStep:
         return self._merged_ctx(eager_ctx)
 
     def run_train_step(
-        self, extern_data_raw: Dict[str, Union[torch.Tensor, numpy.ndarray]], *, global_train_step: int, epoch: int
+        self,
+        extern_data_raw: Dict[str, Union[torch.Tensor, numpy.ndarray]],
+        *,
+        global_train_step: int,
+        epoch: int,
+        epoch_continuous: Optional[float],
     ) -> RunCtx:
         """
         Run one train step: copy the batch into the static buffers,
         then eager warmup / one-time capture / graph replay. Backward included;
         the optimizer step is the caller's job unless "capture_optimizer".
 
+        :param extern_data_raw:
+        :param global_train_step:
+        :param epoch:
+        :param epoch_continuous: None if not known, the traced step reads NaN then
         :return: the run ctx holding the losses; under replay the capture-time ctx,
             its loss tensors refreshed by the replay
         """
@@ -1905,9 +1966,11 @@ class GraphCapturedTrainStep:
             self._last_extern_data_raw = extern_data_raw
         self._global_train_step = global_train_step
         self._epoch = epoch
+        self._epoch_continuous = epoch_continuous
         self._copy_in(extern_data_raw)
         self._step_buf.fill_(global_train_step)
         self._epoch_buf.fill_(epoch)
+        self._epoch_continuous_buf.fill_(float("nan") if epoch_continuous is None else epoch_continuous)
         if self._graph is not None:
             self._graph.replay()
             if self._segmented:
@@ -1922,7 +1985,9 @@ class GraphCapturedTrainStep:
             # eager warmup on a non-default stream, see the module docstring
             self._eager_stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(self._eager_stream):
-                self._ctx = self._warmup_step_dynamic(extern_data_raw, global_train_step=global_train_step, epoch=epoch)
+                self._ctx = self._warmup_step_dynamic(
+                    extern_data_raw, global_train_step=global_train_step, epoch=epoch, epoch_continuous=epoch_continuous
+                )
             torch.cuda.current_stream().wait_stream(self._eager_stream)
             return self._ctx
         if not self._compile:
