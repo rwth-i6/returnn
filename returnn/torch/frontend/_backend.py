@@ -1854,6 +1854,8 @@ class TorchBackend(Backend[torch.Tensor]):
             axis = [axis]
         assert all(isinstance(dim, Dim) for dim in axis)
         raw_dims = [source.get_axis_from_description(dim) for dim in axis]
+        if mode in ("argmax", "argmin") and len(raw_dims) > 1:
+            raise NotImplementedError(f"reduce_{mode} over multiple axes {axis} not supported, on {source}")
         res_dims = [dim for i, dim in enumerate(source.dims) if i not in raw_dims]
         correction_factor: Union[None, float, Tensor] = None
         if use_mask and any(dim.need_masking() for dim in axis):
@@ -1898,8 +1900,6 @@ class TorchBackend(Backend[torch.Tensor]):
         elif mode in ("max", "min"):
             # torch.max/min only take a single dim; amax/amin take multiple
             raw_result = (torch.amax if mode == "max" else torch.amin)(source.raw_tensor, dim=raw_dims)
-        elif mode in ("argmax", "argmin"):
-            raise NotImplementedError(f"reduce_{mode} over multiple axes {axis} not supported, on {source}")
         else:
             raw_result = func(source.raw_tensor, dim=raw_dims)
         if correction_factor is not None:

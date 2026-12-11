@@ -208,3 +208,18 @@ def test_reduce_max_min_multiple_axes_partial():
         assert y.dims == (batch_dim_,)
         ref = torch.stack([ref_func(x_raw[b, :n]) for b, n in enumerate(lens)])
         torch.testing.assert_close(y.raw_tensor, ref)
+
+
+def test_reduce_argmax_argmin_multiple_axes():
+    # not supported, must not silently return the index into the flattened axes
+    import pytest
+
+    rf.select_backend_torch()
+    batch_dim_ = Dim(2, name="batch")
+    in_dim = Dim(3, name="in")
+    feat_dim = Dim(4, name="feat")
+    x = rf.zeros([batch_dim_, in_dim, feat_dim])
+    for func in (rf.reduce_argmax, rf.reduce_argmin):
+        for axis in ([in_dim, feat_dim], [batch_dim_, in_dim, feat_dim]):
+            with pytest.raises(NotImplementedError, match="multiple axes"):
+                func(x, axis=axis)
