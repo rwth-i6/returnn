@@ -283,9 +283,10 @@ class Engine(EngineBase):
             # whole-train-step CUDA-graph capture/replay, incl backward
             # (see returnn.torch.util.graph_capture)
             accum = self.config.typed_dict.get("accum_grad_multiple_step")
-            assert (accum is None or accum == 1) and self.config.int("accum_grad_multiple_step", 1) == 1, (
-                "torch_cuda_graph: grad accumulation not supported"
+            assert accum is None or isinstance(accum, int), (
+                "torch_cuda_graph: grad accumulation only with a fixed accum_grad_multiple_step"
             )
+            accum_grad = self.config.int("accum_grad_multiple_step", 1) > 1
             assert self._grad_scaler is None, "torch_cuda_graph: grad scaler not supported"
             # DDP reduces grads via autograd hooks during backward.
             # The compiled step returns the grads instead, so those hooks never fire.
@@ -326,6 +327,7 @@ class Engine(EngineBase):
                 # lets the capture infer a missing packed_total_bound from the content budget
                 packed_batch_size=self.config.typed_value("packed_batch_size", None),
                 grad_reducer=grad_reducer,
+                accum_grad=accum_grad,
             )
             if self._graph_capture.captures_optimizer:
                 # LR as a device tensor = a graph input: the per-step LR schedule
@@ -679,7 +681,9 @@ class Engine(EngineBase):
                     # (see returnn.torch.util.graph_capture; created in init_train_from_config)
                     extern_data = None
                     train_ctx = self._graph_capture.run_train_step(
-                        extern_data_raw, global_train_step=self.global_train_step
+                        extern_data_raw,
+                        global_train_step=self.global_train_step,
+                        zero_grad=cur_count_grad_accum == 0,  # the first step of an accumulation loop
                     )
                     total_loss = None
                 else:

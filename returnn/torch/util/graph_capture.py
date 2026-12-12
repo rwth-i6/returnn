@@ -32,7 +32,9 @@ see :class:`returnn.torch.distributed.InGraphGradReducer`.
 
 Requirements (asserted):
 
-- ``accum_grad_multiple_step == 1``, no grad scaler, no DDP, no hot reloading.
+- No grad scaler, no DDP, no hot reloading. ``accum_grad_multiple_step`` > 1 (a fixed int) only with "compile",
+  without "partitioned", "capture_optimizer" and ``grad_reduce_in_graph``: the captured step then adds its grads to
+  the static grads, and the grad reduce over the ranks and the optimizer step follow every that many steps.
 - The batch is filled up to ``batch_size_bound`` with zero-length padding seqs.
   With ``mask_padding_seqs``, the batch dim has the bound as capacity and the real batch size as dyn size,
   so the padding seqs are masked.
@@ -501,6 +503,7 @@ class GraphCapturedTrainStep:
         rf_params: Optional[List[rf.Parameter]] = None,
         packed_batch_size: Optional[Dict[str, int]] = None,
         grad_reducer: Optional[InGraphGradReducer] = None,
+        accum_grad: bool = False,
     ):
         """
         :param opts: the ``torch_cuda_graph`` config dict, see the module docstring
@@ -518,6 +521,8 @@ class GraphCapturedTrainStep:
         :param packed_batch_size: the config option, when statically known;
             only to infer a missing "packed_total_bound", see :func:`_get_data_buf`
         :param grad_reducer: allreduce the grads over the ranks inside the compiled step
+        :param accum_grad: grad accumulation (``accum_grad_multiple_step`` > 1): the step adds its grads to the
+            static grads instead of replacing them, see :func:`run_train_step` ``zero_grad``
         """
         assert str(device).startswith("cuda"), f"torch_cuda_graph requires a cuda device, got {device!r}"
         opts = CollectionReadCheckCovered(opts)  # catch unknown (e.g. typo'd) option keys, see below
@@ -598,6 +603,17 @@ class GraphCapturedTrainStep:
             raise ValueError(
                 "torch_distributed grad_reduce_in_graph: needs torch_cuda_graph compile, without partitioned"
             )
+        # grad accumulation: grads <- grads * keep + new grads, in-graph; keep is 0 in the first step of an
+        # accumulation loop (instead of zeroing the grads), else 1
+        self._accum_keep: Optional[torch.Tensor] = None
+        if accum_grad:
+            if not self._compile or self._partitioned or grad_reducer is not None or opts.get("capture_optimizer"):
+                raise ValueError(
+                    "torch_cuda_graph with accum_grad_multiple_step > 1: needs compile, without partitioned,"
+                    " capture_optimizer and torch_distributed grad_reduce_in_graph"
+                    " (the grads are reduced after the last step of the accumulation)"
+                )
+            self._accum_keep = torch.zeros((), dtype=torch.float32, device=device)
         self._compiled_fn: Optional[Callable[[List[torch.Tensor]], tuple]] = None
         self._compiled_n_calls = 0
         self._rf_params = rf_params
@@ -1340,7 +1356,11 @@ class GraphCapturedTrainStep:
         train_raws = [r for r in raws if r.requires_grad]
         assert len(train_raws) == len(grad_outs)
         for r, g in zip(train_raws, grad_outs):
-            r.grad = g
+            if self._accum_keep is not None:
+                # recorded into the graph: accumulate into the static grad of the param, one pass
+                torch.addcmul(g, r.grad, self._accum_keep.to(r.grad.dtype), out=r.grad)
+            else:
+                r.grad = g
 
     def _capture_compiled(self, graph: torch.cuda.CUDAGraph):
         """
@@ -1449,13 +1469,18 @@ class GraphCapturedTrainStep:
         return self._ctx
 
     def run_train_step(
-        self, extern_data_raw: Dict[str, Union[torch.Tensor, numpy.ndarray]], *, global_train_step: int
+        self,
+        extern_data_raw: Dict[str, Union[torch.Tensor, numpy.ndarray]],
+        *,
+        global_train_step: int,
+        zero_grad: bool = True,
     ) -> RunCtx:
         """
         Run one train step: copy the batch into the static buffers,
         then eager warmup / one-time capture / graph replay. Backward included;
         the optimizer step is the caller's job unless "capture_optimizer".
 
+        :param zero_grad: with ``accum_grad``: False adds the grads of this step to the ones of the steps before
         :return: the run ctx holding the losses; under replay the capture-time ctx,
             its loss tensors refreshed by the replay
         """
@@ -1463,6 +1488,10 @@ class GraphCapturedTrainStep:
             self._last_extern_data_raw = extern_data_raw
         self._copy_in(extern_data_raw)
         self._step_buf.fill_(global_train_step)
+        if self._accum_keep is not None:
+            self._accum_keep.fill_(0.0 if zero_grad else 1.0)
+        else:
+            assert zero_grad, "torch_cuda_graph: grad accumulation needs accum_grad"
         if self._graph is not None:
             self._graph.replay()
             return self._ctx
