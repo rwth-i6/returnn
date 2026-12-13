@@ -9,6 +9,7 @@ from typing import Optional, Union, Any, Type, Callable, Sequence, Iterable, Set
 from types import FunctionType, BuiltinFunctionType
 import os
 import gc
+import math
 import numpy
 import torch
 
@@ -180,6 +181,7 @@ class Updater:
         self._current_epoch = 1
         self._current_epoch_continuous = 0.0
         self._num_consec_invalid_gradients_steps = 0
+        self.num_skipped_updates = 0  # updates skipped for an invalid gradient, over the whole run of this process
 
         self.learning_rate_function = self.config.typed_value("dynamic_learning_rate", None)
         if self.learning_rate_function is not None:
@@ -208,6 +210,7 @@ class Updater:
         self.log_grad_norm_p = _parse_log_grad_norm(self.config)
         # the pre-clip grad norm of the last step(), when log_grad_norm_p is set.
         self.last_grad_norm: Optional[torch.Tensor] = None
+        self.last_grad_norm_host: Optional[float] = None
         self._num_allowed_consec_invalid_gradient_steps = self.config.typed_value(
             "num_allowed_consec_invalid_gradient_steps", None
         )
@@ -330,7 +333,9 @@ class Updater:
         """
         return [p.grad for p in self.network.parameters() if p.grad is not None]
 
-    def step(self, *, grad_scaler: Optional[torch.cuda.amp.GradScaler] = None):
+    def step(
+        self, *, grad_scaler: Optional[torch.cuda.amp.GradScaler] = None, stage_graph_reads: bool = False
+    ):
         """
         Perform one step, i.e. update the parameters using the optimizer given the current calculated gradients.
         """
@@ -342,6 +347,7 @@ class Updater:
         # clip_grad_norm_ returns exactly that when nothing modified the grads before it,
         # so in that common case (p=2, only global-norm clipping) it is reused below
         # instead of walking the grads twice.
+        self.last_grad_norm_host = None
         pre_norm = None
         if self.log_grad_norm_p is not None and not (
             self.log_grad_norm_p == 2 and self._grad_clip_global_norm and not self._grad_noise and not self._grad_clip
@@ -362,14 +368,27 @@ class Updater:
                 assert norm is not None
             self.last_grad_norm = pre_norm if pre_norm is not None else norm
 
+        # Validate graph input addresses on the host while the GPU is busy.
+        # Only the finite check intervenes before replay. No state is mutated
+        # on a skipped step, even if a different graph would be needed.
+        replay = None
+        if stage_graph_reads and self._optimizer_step is not None:
+            replay = self._optimizer_step.prepare_replay()
         has_invalid_gradient = False
         if self._num_allowed_consec_invalid_gradient_steps is not None:
             if norm is None:
                 # only reached when no global-norm clip is configured,
                 # so the grads here are in the same state clip_grad_norm_ would have measured
                 norm = torch.nn.utils.get_total_norm(self._grads())
-            has_invalid_gradient = torch.isnan(norm) or torch.isinf(norm)
+            if stage_graph_reads:
+                norm_host = float(norm.item())
+                has_invalid_gradient = not math.isfinite(norm_host)
+                if self.last_grad_norm is norm:
+                    self.last_grad_norm_host = norm_host
+            else:
+                has_invalid_gradient = torch.isnan(norm) or torch.isinf(norm)
             if has_invalid_gradient:
+                self.num_skipped_updates += 1
                 self._num_consec_invalid_gradients_steps += 1
                 if self._num_consec_invalid_gradients_steps > self._num_allowed_consec_invalid_gradient_steps:
                     raise RuntimeError(
@@ -394,7 +413,9 @@ class Updater:
             # update needs to be called even if we discard the update due to an invalid gradient
             grad_scaler.update()
         elif not has_invalid_gradient:
-            if self._optimizer_step is not None:
+            if replay is not None:
+                replay()
+            elif self._optimizer_step is not None:
                 self._optimizer_step.step()
             else:
                 self.optimizer.step()

@@ -119,6 +119,12 @@ class OptimizerStep:
         self._dynamic_scalars: Dict[int, type] = {}
         self._dynamic_scalars_refs: List[torch.Tensor] = []
 
+    def prepare_replay(self) -> Optional[Callable[[], None]]:
+        """Validate all input addresses. Call the result only before any further tensor changes."""
+        if self._graph is not None and self._signature(self._inputs()) == self._graph_signature:
+            return self._graph.replay
+        return None
+
     def step(self):
         """one optimizer update, like ``optimizer.step()``"""
         if self._graph is not None:

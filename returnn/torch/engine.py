@@ -555,6 +555,31 @@ class Engine(EngineBase):
         step_idx = 0
         epoch_start_time = time.monotonic()
 
+        # Optional overlap of graph scalar readout, clipping and optimizer submission.
+        stage_graph_reads = self._graph_capture is not None and self.config.bool("torch_stage_graph_reads", False)
+        # Optional (default off): complete_frac never steps back within the epoch: the running max of the values
+        # shared over the ranks (sync_complete_frac). Their mean can step back (per-rank progress estimates), and
+        # with it a schedule on epoch_continuous. Monotonic only if every step syncs over the whole world (as
+        # sync_complete_frac with a flat setup); with sparse or hierarchical syncs a local value in between can
+        # still be higher than a later synced one.
+        monotonic_complete_frac = self.config.bool("torch_monotonic_complete_frac", False)
+        synced_frac_max = -1.0
+        # Optional (default off): the epoch summary also says the updates skipped for an invalid gradient and the
+        # learning rate of the last applied update (the schedule's next value is what a checkpoint stores). A step
+        # that a GradScaler skips internally is not seen by the skip counter (counted as applied).
+        log_update_summary = self.config.bool("torch_log_update_summary", False)
+        skipped_before = self._updater.num_skipped_updates
+        last_applied_lr = lr_candidate = None
+        skips_at_candidate = skipped_before
+        # Optional (default off): after this global train step every rank finishes its GPU work and prints a
+        # completion marker (no collective); a step bench requires the marker of every rank to tell a healthy stop
+        # from a late failure.
+        completion_marker_step = self.config.typed_value("torch_completion_marker_step", None)
+        # Optional (default off): for the train losses whose name ends with one of these suffixes (e.g. "_max"), also
+        # the true max over the steps of the epoch and over the ranks, printed at the epoch end (the epoch value is
+        # the mean of the step values of rank 0).
+        max_loss_suffixes = tuple(self.config.typed_value("torch_train_max_loss_suffixes", None) or ())
+        step_max: Dict[str, float] = {}
         data_iter = iter(self._train_dataloader)
         elapsed_computation_time = 0
 
@@ -637,6 +662,8 @@ class Engine(EngineBase):
                         size = level.group_size()
                         _has_data[0] = _data_info[0] == size
                         complete_frac = float(_data_info[2]) / size if _data_info[1] == size else -1.0
+                        if monotonic_complete_frac and complete_frac >= 0.0:
+                            synced_frac_max = max(synced_frac_max, complete_frac)
                     else:
                         torch.distributed.all_reduce(_has_data, op=torch.distributed.ReduceOp.MIN, group=level.group)
                 if not _has_data[0]:
@@ -666,6 +693,8 @@ class Engine(EngineBase):
                     {k: int(util.prod(extern_data_raw[k].shape[:2])) for k in keys_w_seq_len},
                 )
 
+                if monotonic_complete_frac and complete_frac >= 0.0:
+                    complete_frac = max(complete_frac, synced_frac_max)
                 epoch_continuous = self.epoch - 1 + complete_frac if complete_frac >= 0.0 else None
                 num_seqs = int(extern_data_raw["num_seqs"])
 
@@ -698,19 +727,22 @@ class Engine(EngineBase):
                     train_ctx = rf.get_run_ctx()
                     total_loss = train_ctx.total_loss()
 
-                losses_dict = NumbersDict(
-                    {
-                        name: (
-                            float(loss.get_summed_loss().raw_tensor.detach().cpu().item())
-                            if self._device != "meta"
-                            else float("nan")
-                        )
-                        for name, loss in train_ctx.losses.items()
-                    }
-                )
-                inv_norm_factors_dict = NumbersDict(
-                    {name: float(_to_raw(loss.get_inv_norm_factor())) for name, loss in train_ctx.losses.items()}
-                )
+                if stage_graph_reads:
+                    read_graph_losses = _snapshot_graph_losses(train_ctx)
+                else:
+                    losses_dict = NumbersDict(
+                        {
+                            name: (
+                                float(loss.get_summed_loss().raw_tensor.detach().cpu().item())
+                                if self._device != "meta"
+                                else float("nan")
+                            )
+                            for name, loss in train_ctx.losses.items()
+                        }
+                    )
+                    inv_norm_factors_dict = NumbersDict(
+                        {name: float(_to_raw(loss.get_inv_norm_factor())) for name, loss in train_ctx.losses.items()}
+                    )
 
                 if accum_grad_multiple_step_dyn:
                     accum_grad_multiple_step = accum_grad_multiple_step_dyn(
@@ -743,10 +775,21 @@ class Engine(EngineBase):
 
                 # only update the weights when every gradient accumulation loop ends
                 # (under graph capture with capture_optimizer, the update is inside the graph)
+                if log_update_summary:
+                    # the previous update's LR counts once no skip has been counted since (a staged step decides late)
+                    if lr_candidate is not None and self._updater.num_skipped_updates == skips_at_candidate:
+                        last_applied_lr = lr_candidate
+                    lr_candidate = None
+                    if perform_update_step:
+                        lr_candidate = self._updater.get_effective_learning_rate()
+                        skips_at_candidate = self._updater.num_skipped_updates
                 if perform_update_step and (self._graph_capture is None or not self._graph_capture.captures_optimizer):
                     with record_function("optimizer_step"):
-                        self._updater.step(grad_scaler=self._grad_scaler)
+                        self._updater.step(grad_scaler=self._grad_scaler, stage_graph_reads=stage_graph_reads)
                 zero_grad_next_step = perform_update_step
+
+                if stage_graph_reads:
+                    losses_dict, inv_norm_factors_dict = read_graph_losses()
 
                 if self._updater.log_grad_norm_p is not None and perform_update_step:
                     key = f"grad_norm:p{simplify_and_format_number(self._updater.log_grad_norm_p)}"
@@ -755,7 +798,13 @@ class Engine(EngineBase):
                     # recorded pre-clip inside updater.step (in-graph static tensor under capture)
                     grad_norm = self._updater.last_grad_norm
                     assert grad_norm is not None
-                    losses_dict[key] = float(grad_norm)  # device sync, as before
+                    # Use only the value just read by this update. The graph
+                    # that contains an optimizer has a separate readout path.
+                    if stage_graph_reads and not self._graph_capture.captures_optimizer:
+                        grad_norm_host = self._updater.last_grad_norm_host
+                    else:
+                        grad_norm_host = None
+                    losses_dict[key] = grad_norm_host if grad_norm_host is not None else float(grad_norm)
 
                 if perform_update_step:
                     if self._torch_distributed_ctx:
@@ -773,6 +822,10 @@ class Engine(EngineBase):
                 accumulated_losses_dict += losses_dict
                 accumulated_inv_norm_factors_dict += inv_norm_factors_dict
                 eval_info = self._maybe_extend_losses_info(losses_dict / inv_norm_factors_dict)
+                for key in losses_dict.keys() if max_loss_suffixes else ():
+                    if key.endswith(max_loss_suffixes) and inv_norm_factors_dict[key]:
+                        value = float(losses_dict[key]) / float(inv_norm_factors_dict[key])
+                        step_max[key] = _nan_max(step_max.get(key, value), value)
                 _print_process(
                     report_prefix,
                     step=step_idx,
@@ -864,6 +917,11 @@ class Engine(EngineBase):
                 self._updater.set_current_train_step(
                     global_train_step=self.global_train_step, epoch=self.epoch, epoch_continuous=epoch_continuous
                 )
+                if completion_marker_step is not None and self.global_train_step == completion_marker_step:
+                    if str(self._device).startswith("cuda"):
+                        torch.cuda.synchronize(self._device)
+                    rank = self._torch_distributed_ctx.rank() if self._torch_distributed_ctx else 0
+                    print(f"Completion marker: rank {rank} passed train step {completion_marker_step}", file=log.v1)
 
                 if prof:
                     prof.step()
@@ -885,6 +943,9 @@ class Engine(EngineBase):
                 module=self._pt_model, optimizer=self._updater.get_optimizer(), global_train_step=self.global_train_step
             )
 
+        if stage_graph_reads and str(self._device).startswith("cuda"):
+            # Include the last update in elapsed time even when its gradient norm was already on the host.
+            torch.cuda.synchronize(self._device)
         elapsed = time.monotonic() - epoch_start_time
         elapsed_computation_percentage = elapsed_computation_time / elapsed
         # Frames the computation ran over but which carry no content.
@@ -915,6 +976,24 @@ class Engine(EngineBase):
             f"{slack_str} {'bound slack' if bound_shapes else 'padding'})",
             file=log.v3,
         )
+        if log_update_summary and lr_candidate is not None and self._updater.num_skipped_updates == skips_at_candidate:
+            last_applied_lr = lr_candidate
+        if max_loss_suffixes:
+            if self._torch_distributed_ctx:  # every rank, also one without keys: gathered by name, then merged
+                gathered = [None] * torch.distributed.get_world_size()
+                torch.distributed.all_gather_object(gathered, step_max)
+                step_max = {}
+                for other in gathered:
+                    for key, value in other.items():
+                        step_max[key] = _nan_max(step_max.get(key, value), value)
+            maxima = ", ".join(f"{k} {v:.6g}" for k, v in step_max.items())
+            print(f"Epoch {self.epoch}: train max over steps and ranks: {maxima}", file=log.v3)
+        if log_update_summary:
+            print(
+                f"Epoch {self.epoch}: {self._updater.num_skipped_updates - skipped_before} updates skipped"
+                f" (invalid gradient), last applied learning rate {last_applied_lr}",
+                file=log.v3,
+            )
 
         self.learning_rate_control.epoch_data[self.epoch].meta.update(
             {
@@ -1950,6 +2029,46 @@ class Engine(EngineBase):
                 break
 
 
+def _snapshot_graph_losses(ctx):
+    """Enqueue scalar snapshots now. Read after clipping and optimizer launch.
+
+    Some scalar losses are views of diagnostics overwritten by the optimizer.
+    Stack them on the current stream before the update. Keep counts in their
+    original dtype and snapshot CPU scalars synchronously.
+    """
+    names = tuple(ctx.losses)
+    sums = [loss.get_summed_loss().raw_tensor for loss in ctx.losses.values()]
+    inv = [loss.get_inv_norm_factor() for loss in ctx.losses.values()]
+    values = sums + [v.raw_tensor if isinstance(v, Tensor) else v for v in inv]
+    groups = {}
+    for i, v in enumerate(values):
+        if isinstance(v, torch.Tensor) and v.is_cuda:
+            groups.setdefault((v.device, v.dtype), []).append(i)
+        else:
+            values[i] = float(v)
+    snapshots = []
+    for indices in groups.values():
+        packed = torch.stack([values[i].detach().reshape(()) for i in indices])
+        # Do not place a D2H copy *after* the optimizer graph. The norm
+        # check on the same stream usually has to wait for this work anyway.
+        staging = torch.empty_like(packed, device="cpu", pin_memory=True)
+        staging.copy_(packed, non_blocking=True)
+        ready = torch.cuda.Event()
+        ready.record(torch.cuda.current_stream(packed.device))
+        snapshots.append((indices, staging, ready))
+
+    def read():
+        for indices, staging, ready in snapshots:
+            # Also correct without a finite check or on an accumulation step.
+            ready.synchronize()
+            for i, x in zip(indices, staging.tolist()):
+                values[i] = float(x)
+        n = len(names)
+        return NumbersDict(dict(zip(names, values[:n]))), NumbersDict(dict(zip(names, values[n:])))
+
+    return read
+
+
 def _to_raw(n: Union[int, float, Tensor]):
     if isinstance(n, (int, float)):
         return n
@@ -2027,6 +2146,11 @@ def _print_process(
         if start_elapsed is not None and complete_frac is None:
             info += ["(unk epoch len)"]
         print(", ".join(filter(None, info)), file=log.v5)
+
+
+def _nan_max(a: float, b: float) -> float:
+    """max that keeps a NaN (Python's max depends on the order with a NaN)"""
+    return a if a != a else b if b != b else max(a, b)
 
 
 def _format_score(score: Dict[str, float]) -> str:

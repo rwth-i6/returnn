@@ -35,6 +35,8 @@ Requirements (asserted):
 - No grad scaler, no DDP, no hot reloading. ``accum_grad_multiple_step`` > 1 (a fixed int) only with "compile",
   without "partitioned", "capture_optimizer" and ``grad_reduce_in_graph``: the captured step then adds its grads to
   the static grads, and the grad reduce over the ranks and the optimizer step follow every that many steps.
+  Option "accum_zero_fill" (default False): the first step of a loop starts from grads filled with zeros, so a
+  non-finite grad left by a skipped update is not carried into the next loop.
 - The batch is filled up to ``batch_size_bound`` with zero-length padding seqs.
   With ``mask_padding_seqs``, the batch dim has the bound as capacity and the real batch size as dyn size,
   so the padding seqs are masked.
@@ -614,6 +616,10 @@ class GraphCapturedTrainStep:
                     " (the grads are reduced after the last step of the accumulation)"
                 )
             self._accum_keep = torch.zeros((), dtype=torch.float32, device=device)
+        # opts "accum_zero_fill" (default False): with accumulation, the first step of a loop fills the static grads
+        # with zeros before the step (outside the graph), so a non-finite grad of a skipped update is not kept
+        # (keep 0 times NaN is NaN)
+        self._accum_zero_fill = bool(opts.get("accum_zero_fill", False))
         self._compiled_fn: Optional[Callable[[List[torch.Tensor]], tuple]] = None
         self._compiled_n_calls = 0
         self._rf_params = rf_params
@@ -1489,6 +1495,8 @@ class GraphCapturedTrainStep:
         self._copy_in(extern_data_raw)
         self._step_buf.fill_(global_train_step)
         if self._accum_keep is not None:
+            if zero_grad and self._accum_zero_fill:
+                torch._foreach_zero_([p.grad for p in self._grad_params])
             self._accum_keep.fill_(0.0 if zero_grad else 1.0)
         else:
             assert zero_grad, "torch_cuda_graph: grad accumulation needs accum_grad"
