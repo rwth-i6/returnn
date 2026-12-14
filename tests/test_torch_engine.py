@@ -784,6 +784,32 @@ def test_torch_engine_preload_prefix_custom_missing_load_func():
     assert torch.equal(model.sub.bias, checkpoint["b"])
 
 
+def test_torch_engine_preload_prefix_custom_missing_load_func_init_for_train_always():
+    checkpoint = {"w": torch.randn(2, 3), "b": torch.randn(2)}
+    with tempfile.TemporaryDirectory(prefix="returnn_test_preload") as tmp_dir:
+        engine_custom = _init_preload_prefix_engine(
+            tmp_dir,
+            checkpoint,
+            preload_opts=dict(init_for_train="always", custom_missing_load_func=_preload_prefix_custom_load_func),
+            task="train",
+            model=f"{tmp_dir}/model",
+        )
+        engine_file = _init_preload_prefix_engine(
+            tmp_dir,
+            {"weight": checkpoint["w"], "bias": checkpoint["b"]},
+            preload_opts=dict(init_for_train="always"),
+            task="train",
+            model=f"{tmp_dir}/model",
+        )
+    for engine in [engine_custom, engine_file]:
+        model = engine.get_pt_model()
+        assert not dict(model.named_parameters())
+        assert set(dict(model.named_buffers()).keys()) == {"sub.weight", "sub.bias"}
+        assert not model.state_dict()
+        assert torch.equal(model.sub.weight, checkpoint["w"])
+        assert torch.equal(model.sub.bias, checkpoint["b"])
+
+
 def test_min_seq_len():
     from returnn.datasets.generating import DummyDataset
 
