@@ -480,9 +480,38 @@ def test_concat_packed_separate_packings():
     _assert_equal_non_padded(out_p, ref, batch_dim, out_dim)
 
 
+def test_concat_packed_with_plain_sources():
+    # [prefix | audio | suffix | text], prefix and suffix plain
+    rf.select_backend_torch()
+    a, batch_dim, a_dim, feat_dim = _make_input(batch_size=3, seq_lens=(5, 1, 4), seed=1)
+    b_dim = Dim(
+        Tensor("b_len", dims=[batch_dim], dtype="int32", raw_tensor=torch.tensor([2, 3, 1], dtype=torch.int32)),
+        name="b_time",
+    )
+    gen = torch.Generator().manual_seed(3)
+    b = Tensor("b", dims=[batch_dim, b_dim, feat_dim], dtype="float32", raw_tensor=torch.randn(3, 3, 4, generator=gen))
+    prefix_dim = Dim(2, name="prefix")
+    suffix_dim = Dim(
+        Tensor("suffix_len", dims=[batch_dim], dtype="int32", raw_tensor=torch.tensor([3, 0, 2], dtype=torch.int32)),
+        name="suffix",
+    )
+    prefix = Tensor("prefix", dims=[prefix_dim, feat_dim], dtype="float32", raw_tensor=torch.randn(2, 4, generator=gen))
+    suffix = Tensor(
+        "suffix",
+        dims=[batch_dim, suffix_dim, feat_dim],
+        dtype="float32",
+        raw_tensor=torch.randn(3, 3, 4, generator=gen),
+    )
+    parts = [(prefix, prefix_dim), (a, a_dim), (suffix, suffix_dim), (b, b_dim)]
+    ref, out_dim = rf.concat(*parts, allow_broadcast=True, handle_dynamic_dims=True)
+    parts_p = [(prefix, prefix_dim), (packed.pack(a), a_dim), (suffix, suffix_dim), (packed.pack(b), b_dim)]
+    out_p, _ = rf.concat(*parts_p, allow_broadcast=True, handle_dynamic_dims=True, out_dim=out_dim)
+    assert packed.is_packed(out_p)
+    _assert_equal_non_padded(out_p, ref, batch_dim, out_dim)
+
+
 def test_concat_packed_empty_source():
-    # eval feeds no text stream, so one source is empty and its packed buffer has zero rows.
-    # such a buffer has no last row to clip indices to, and it contributes no frames at all.
+    # an empty source has no last row to clip to
     rf.select_backend_torch()
     a, batch_dim, a_dim, feat_dim = _make_input(batch_size=3, seq_lens=(5, 1, 4), seed=1)
     b_dim = Dim(
@@ -495,6 +524,13 @@ def test_concat_packed_empty_source():
     out_p, _ = rf.concat((ap, a_dim), (bp, b_dim), handle_dynamic_dims=True, out_dim=out_dim)
     assert packed.is_packed(out_p)
     _assert_equal_non_padded(out_p, ref, batch_dim, out_dim)
+
+    for parts in [[(b, b_dim), (a, a_dim)], [(a, a_dim), (b, b_dim)]]:
+        ref, out_dim = rf.concat(*parts, handle_dynamic_dims=True)
+        parts_p = [(packed.pack(x), d) if x is a else (x, d) for x, d in parts]
+        out_p, _ = rf.concat(*parts_p, handle_dynamic_dims=True, out_dim=out_dim)
+        assert packed.is_packed(out_p)
+        _assert_equal_non_padded(out_p, ref, batch_dim, out_dim)
 
 
 def test_concat_packed_static_traceable():
@@ -531,6 +567,43 @@ def test_concat_packed_static_traceable():
     assert raw.packed_dim.dimension == buf_a + buf_b, f"buffer {raw.packed_dim} != {buf_a + buf_b}"
     lens = out_dim.dyn_size_ext.raw_tensor
     assert lens[: len(live_a)].tolist() == [x + y for x, y in zip(live_a, live_b)], lens[:3].tolist()
+
+    # [prefix | a | suffix | b], prefix and suffix plain
+    prefix_len, suffix_cap = 2, 3
+    prefix_dim = Dim(prefix_len, name="prefix")
+    prefix = Tensor("prefix", dims=[prefix_dim, f_dim], dtype="float32", raw_tensor=torch.randn(prefix_len, feat))
+    suffix_lens = [1, 3, 0] + [0] * (n_seq_cap - 3)
+    suffix_dim = Dim(
+        Tensor("suffix_len", dims=[b_dim], dtype="int32", raw_tensor=torch.tensor(suffix_lens, dtype=torch.int32)),
+        name="suffix",
+    )
+    suffix_dim.capacity = suffix_cap
+    suffix = Tensor(
+        "suffix", dims=[b_dim, suffix_dim, f_dim], dtype="float32", raw_tensor=torch.randn(n_seq_cap, suffix_cap, feat)
+    )
+    parts = [(prefix, prefix_dim), (ap, a_dim), (suffix, suffix_dim), (bp, b_sp)]
+    with rf.set_static_traceable_ctx():
+        out, out_dim = rf.concat(*parts, allow_broadcast=True, handle_dynamic_dims=True)
+    assert packed.is_packed(out)
+    expected_buf = n_seq_cap * prefix_len + buf_a + n_seq_cap * suffix_cap + buf_b
+    assert out.raw_tensor.packed_dim.dimension == expected_buf, f"buffer {out.raw_tensor.packed_dim} != {expected_buf}"
+    out_eager, _ = rf.concat(*parts, allow_broadcast=True, handle_dynamic_dims=True, out_dim=out_dim)
+    _assert_equal_non_padded(out, packed.unpack(out_eager), b_dim, out_dim)
+
+    # static size-0 plain source adds nothing to the bound
+    empty_dim = Dim(0, name="empty")
+    empty = Tensor("empty", dims=[empty_dim, f_dim], dtype="float32", raw_tensor=torch.zeros(0, feat))
+    parts = [(empty, empty_dim), (ap, a_dim)]
+    with rf.set_static_traceable_ctx():
+        out, out_dim = rf.concat(*parts, allow_broadcast=True, handle_dynamic_dims=True)
+    assert packed.is_packed(out)
+    assert out.raw_tensor.packed_dim.dimension == buf_a, f"buffer {out.raw_tensor.packed_dim} != {buf_a}"
+    out_eager, _ = rf.concat(*parts, allow_broadcast=True, handle_dynamic_dims=True, out_dim=out_dim)
+    _assert_equal_non_padded(out, packed.unpack(out_eager), b_dim, out_dim)
+    a_pad = packed.unpack(ap).copy_transpose([b_dim, a_dim, f_dim]).raw_tensor
+    out_pad = packed.unpack(out).copy_transpose([b_dim, out_dim, f_dim]).raw_tensor
+    for i, n in enumerate(live_a):
+        torch.testing.assert_close(out_pad[i, :n], a_pad[i, :n])
 
 
 def test_conformer():
