@@ -68,6 +68,37 @@ def test_linear():
     run_model(extern_data, lambda *, epoch, step: _Net(), _forward_step)
 
 
+def test_lora_linear():
+    """
+    Zero-init LoRA is the base linear, non-zero LoRA matches x W + b + scale x A B, trainable params.
+    """
+    import torch
+
+    rf.select_backend_torch()
+    in_dim, out_dim, batch_dim = Dim(8, name="in"), Dim(6, name="out"), Dim(5, name="batch")
+    lin = rf.LoRALinear(in_dim, out_dim, rank=3, alpha=16.0, use_rslora=True)
+    x = rf.random_normal([batch_dim, in_dim])
+    y = lin(x)
+    y_base = rf.matmul(x, lin.weight, reduce=in_dim) + lin.bias
+    torch.testing.assert_close(y.raw_tensor, y_base.copy_compatible_to(y).raw_tensor)
+    trainable = {name for name, p in lin.named_parameters() if p.raw_tensor.requires_grad}
+    assert trainable == {"lora_a", "lora_b"}, trainable
+
+    with torch.no_grad():
+        lin.lora_b.raw_tensor.normal_()
+    y = lin(x)
+    assert y.feature_dim == out_dim
+    x_, w, b = x.raw_tensor, lin.weight.raw_tensor, lin.bias.raw_tensor
+    a, b_lora = lin.lora_a.raw_tensor, lin.lora_b.raw_tensor
+    y_ref = x_ @ w + b + 16.0 / 3**0.5 * (x_ @ a) @ b_lora
+    torch.testing.assert_close(y.copy_transpose((batch_dim, out_dim)).raw_tensor, y_ref)
+
+    lin = rf.LoRALinear(in_dim, out_dim, with_bias=False, rank=2, alpha=4.0, freeze_base=False)
+    assert lin.lora_scale == 2.0
+    trainable = {name for name, p in lin.named_parameters() if p.raw_tensor.requires_grad}
+    assert trainable == {"weight", "lora_a", "lora_b"}, trainable
+
+
 # Now come some tests for some base functionality.
 
 
