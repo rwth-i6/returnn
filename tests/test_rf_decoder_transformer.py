@@ -587,6 +587,56 @@ def _same_seq_labels(seq: Tensor, *, spatial_dim: Dim, beam_dim: Dim) -> Tuple[T
     return same_seq_labels, beam_dual_dim
 
 
+def test_transformer_decoder_gqa_capacity():
+    """
+    Decoder-only with :class:`rf.RotaryPosGroupedQueryCausalSelfAttention`:
+    full seq vs stepwise, with unbounded and with bounded (``capacity``) KV cache.
+    """
+    from returnn.frontend.decoder.transformer import TransformerDecoder
+
+    rf.select_backend_torch()
+    rf.set_random_seed(42)
+
+    model = TransformerDecoder(
+        encoder_dim=None,
+        vocab_dim=Dim(11, name="vocab"),
+        model_dim=Dim(32, name="model"),
+        num_layers=2,
+        num_heads=4,
+        pos_enc=None,
+        norm=rf.RMSNorm,
+        decoder_layer_opts=dict(
+            self_att=rf.RotaryPosGroupedQueryCausalSelfAttention,
+            self_att_opts=dict(num_kv_heads=2, head_dim=8, qk_norm=rf.RMSNorm),
+        ),
+        dropout=0,
+        att_dropout=0,
+    )
+
+    batch_dim = Dim(3, name="batch")
+    seq_dim = Dim(rf.random_uniform([batch_dim], minval=4, maxval=9, dtype="int32"), name="seq")
+    in_ = rf.random_uniform([batch_dim, seq_dim], sparse_dim=model.vocab_dim)
+    max_len = int(seq_dim.get_dim_value())
+    mask = rf.sequence_mask([batch_dim, seq_dim]).copy_transpose((batch_dim, seq_dim)).raw_tensor
+
+    out_full, _ = model(in_, spatial_dim=seq_dim, state=model.default_initial_state(batch_dims=[batch_dim]))
+    out_full = out_full.copy_transpose((batch_dim, seq_dim, model.vocab_dim)).raw_tensor
+
+    for capacity in (None, max_len):
+        print("capacity:", capacity)
+        state = model.default_initial_state(batch_dims=[batch_dim], capacity=capacity)
+        if capacity is not None:
+            self_att_state = state["0"].self_att
+            assert self_att_state.accum_axis.capacity == capacity
+            k_accum = self_att_state.k_accum
+            assert k_accum.raw_tensor.shape[k_accum.get_axis_from_description(self_att_state.accum_axis)] == capacity
+        for t in range(max_len):
+            label = rf.gather(in_, axis=seq_dim, indices=t)  # (B,)
+            out_step, state = model(label, spatial_dim=single_step_dim, state=state)
+            out_step = out_step.copy_transpose((batch_dim, model.vocab_dim)).raw_tensor
+            torch.testing.assert_close(out_step[mask[:, t]], out_full[:, t][mask[:, t]], atol=1e-5, rtol=1e-5)
+
+
 if __name__ == "__main__":
     better_exchook.install()
     if len(sys.argv) <= 1:

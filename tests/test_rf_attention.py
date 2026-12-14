@@ -519,6 +519,109 @@ def test_rope_causal_self_att_rope_base():
     _check_rope_causal_self_att_vs_hf(rope_base=1_000_000.0)
 
 
+def _check_rope_gqa_causal_self_att_vs_hf(*, qk_norm: bool):
+    import torch
+
+    if qk_norm:
+        import unittest
+
+        try:
+            from transformers import Qwen3Config as Config
+            from transformers.models.qwen3.modeling_qwen3 import (
+                Qwen3Attention as Attention,
+                Qwen3RotaryEmbedding as RotaryEmbedding,
+            )
+        except ImportError:
+            raise unittest.SkipTest("transformers without Qwen3")
+    else:
+        from transformers import LlamaConfig as Config
+        from transformers.models.llama.modeling_llama import (
+            LlamaAttention as Attention,
+            LlamaRotaryEmbedding as RotaryEmbedding,
+        )
+
+    head_dim = 32
+    config = Config(
+        vocab_size=11,
+        hidden_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=head_dim,
+        rope_theta=1e6,
+        attention_bias=True,
+        attn_implementation="eager",
+    )
+    torch.manual_seed(42)
+    model_hf = Attention(config, layer_idx=0)
+    model_hf.eval()
+    with torch.no_grad():
+        for p in model_hf.parameters():
+            if p.dim() == 1 and qk_norm and p.shape[0] == head_dim:
+                p.uniform_(0.5, 1.5)
+            else:
+                p.normal_(0, 0.3)
+
+    rf.select_backend_torch()
+    rf.set_random_seed(42)
+
+    model_dim = Dim(config.hidden_size, name="model")
+    model_rf = rf.RotaryPosGroupedQueryCausalSelfAttention(
+        in_dim=model_dim,
+        proj_dim=model_dim,
+        num_heads=config.num_attention_heads,
+        num_kv_heads=config.num_key_value_heads,
+        head_dim=head_dim,
+        qkv_with_bias=True,
+        proj_with_bias=True,
+        qk_norm=rf.RMSNorm if qk_norm else None,
+        rope_base=1e6,
+        att_dropout=0.0,
+    )
+
+    def _rope_reorder(x: torch.Tensor) -> torch.Tensor:
+        # hf rotate_half layout -> rf interleaved pairs
+        return x.unflatten(-1, (-1, 2, head_dim // 2)).transpose(-1, -2).flatten(-3)
+
+    with torch.no_grad():
+        for name in ["q", "k", "v", "proj"]:
+            lin_hf = getattr(model_hf, {"proj": "o_proj"}.get(name, f"{name}_proj"))
+            lin_rf = getattr(model_rf, name)
+            weight, bias = lin_hf.weight.T, lin_hf.bias  # (in,out), (out,)
+            if name in ("q", "k"):
+                weight, bias = _rope_reorder(weight), _rope_reorder(bias)
+            lin_rf.weight.raw_tensor.copy_(weight)
+            lin_rf.bias.raw_tensor.copy_(bias)
+        if qk_norm:
+            model_rf.q_norm.scale.raw_tensor.copy_(_rope_reorder(model_hf.q_norm.weight))
+            model_rf.k_norm.scale.raw_tensor.copy_(_rope_reorder(model_hf.k_norm.weight))
+
+    batch_dim = Dim(3, name="batch")
+    seq_dim = Dim(rf.random_uniform([batch_dim], minval=7, maxval=13, dtype="int32"), name="seq")
+    in_ = rf.random_normal([batch_dim, seq_dim, model_dim])
+    out_rf, _ = model_rf(in_, axis=seq_dim)
+    out_rf = out_rf.copy_transpose((batch_dim, seq_dim, model_dim))
+
+    x = in_.raw_tensor
+    seq_len = x.shape[1]
+    causal_mask = torch.full((seq_len, seq_len), torch.finfo(x.dtype).min).triu(1)[None, None]  # (1,1,T,T)
+    position_ids = torch.arange(seq_len)[None].expand(x.shape[0], -1)  # (B,T)
+    position_embeddings = RotaryEmbedding(config=config)(x, position_ids=position_ids)
+    with torch.no_grad():
+        out_hf, *_ = model_hf(x, attention_mask=causal_mask, position_embeddings=position_embeddings)
+
+    # padded frames differ: hf only gets the causal mask here
+    mask = rf.sequence_mask([batch_dim, seq_dim]).copy_transpose((batch_dim, seq_dim)).raw_tensor
+    torch.testing.assert_close(out_rf.raw_tensor[mask], out_hf[mask], atol=1e-4, rtol=1e-4)
+
+
+def test_rope_gqa_causal_self_att():
+    _check_rope_gqa_causal_self_att_vs_hf(qk_norm=False)
+
+
+def test_rope_gqa_causal_self_att_qk_norm():
+    _check_rope_gqa_causal_self_att_vs_hf(qk_norm=True)
+
+
 def test_causal_self_att_variants_single_step_vs_full_seq():
     from returnn.tensor import single_step_dim
 
@@ -575,6 +678,11 @@ def test_causal_self_att_variants_single_step_vs_full_seq():
     def _make_rope_causal_self_att_rope_base(**_kwargs):
         return rf.RotaryPosCausalSelfAttention(**common_opts, rope_base=1_000_000.0)
 
+    def _make_rope_gqa_causal_self_att(**_kwargs):
+        return rf.RotaryPosGroupedQueryCausalSelfAttention(
+            **common_opts, num_kv_heads=1, qkv_with_bias=True, qk_norm=rf.RMSNorm
+        )
+
     def _make_rel_pos_causal_self_att(**_kwargs):
         return rf.RelPosCausalSelfAttention(**common_opts)
 
@@ -582,6 +690,7 @@ def test_causal_self_att_variants_single_step_vs_full_seq():
         _make_causal_self_att,
         _make_rope_causal_self_att,
         _make_rope_causal_self_att_rope_base,
+        _make_rope_gqa_causal_self_att,
         _make_rel_pos_causal_self_att,
     ]
 
