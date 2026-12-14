@@ -5859,6 +5859,9 @@ def regap(
     out = helper.rewrap(inner_new, name="regap")
     if source.feature_dim is not None and out.feature_dim is None:
         out.feature_dim = source.feature_dim
+    if source.sparse_dim is not None:
+        # the virtual tensor's sparse dim, not the inner buffer's
+        out.sparse_dim = source.sparse_dim
     return out
 
 
