@@ -434,6 +434,39 @@ def test_gather_packed_keeps_sparse_dim():
     assert out.sparse_dim == wider, f"sparse dim lost: {out.sparse_dim}"
 
 
+def test_packed_sparse_dim_set_after_pack():
+    rf.select_backend_torch()
+    batch_dim = Dim(2, name="batch")
+    time_dim = Dim(Tensor("time", dims=[batch_dim], dtype="int32", raw_tensor=torch.tensor([4, 2], dtype=torch.int32)))
+    mask = torch.arange(4)[None, :] < torch.tensor([4, 2])[:, None]
+    vocab = Dim(7, name="vocab")
+    wider = Dim(8, name="vocab+1")
+    gen = torch.Generator().manual_seed(3)
+    for inner_sparse, sparse_dim in [(None, vocab), (vocab, wider)]:
+        y_raw = torch.randint(0, 7, (2, 4), dtype=torch.int32, generator=gen)
+        y = Tensor("y", dims=[batch_dim, time_dim], dtype="int32", raw_tensor=y_raw, sparse_dim=inner_sparse)
+        y_ref = y.copy()
+        y_ref.sparse_dim = sparse_dim
+        logits = Tensor(
+            "logits",
+            dims=[batch_dim, time_dim, sparse_dim],
+            dtype="float32",
+            raw_tensor=torch.randn(2, 4, sparse_dim.dimension, generator=gen),
+            feature_dim=sparse_dim,
+        )
+        ce_ref = rf.cross_entropy(estimated=logits, target=y_ref, axis=sparse_dim, estimated_type="logits")
+        for y_opts in [{}, dict(gap=2, align=4)]:
+            yp = packed.pack(y, **y_opts).copy()
+            yp.sparse_dim = sparse_dim
+            y_flat, flat_dim = rf.pack_padded(yp, dims=[batch_dim, time_dim])
+            assert y_flat.sparse_dim == sparse_dim, f"{y_opts}: flat sparse dim {y_flat.sparse_dim}"
+            torch.testing.assert_close(y_flat.copy_compatible_to_dims_raw([flat_dim]), y_raw[mask])
+            for logits_opts in [{}, dict(gap=2, align=4)]:
+                lp = packed.pack(logits, **logits_opts)
+                ce = rf.cross_entropy(estimated=lp, target=yp, axis=sparse_dim, estimated_type="logits")
+                _assert_equal_non_padded(ce, ce_ref, batch_dim, time_dim)
+
+
 def test_repeat_packed_static_traceable():
     # the captured regime: batch_size_bound makes the batch dim static, so the repeat buffer
     # must be a static size derived from the declared expansion factor
