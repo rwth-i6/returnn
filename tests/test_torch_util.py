@@ -394,6 +394,54 @@ def test_inductor_fw_compiler_backends():
         torch.testing.assert_close(f_compiled(x, y), _f(x, y))
 
 
+@unittest.skipIf(torch.__version__ < (2, 5), "CheckpointPolicy recompute tags in the partitioner need torch >= 2.5")
+def test_graph_capture_partition_fn_force_save():
+    """
+    torch_cuda_graph "partitioned" partition_fn passes under activation_memory_budget or aggressive_recomputation:
+    record_function nodes are stripped, RNG ops and fused-attention q/k/v are never recomputed in the backward
+    """
+    from functorch.compile import aot_function, nop
+    from torch._functorch.partitioners import min_cut_rematerialization_partition
+    from returnn.torch.util.graph_capture import _force_save_unsafe_recompute, _remove_record_function_nodes
+
+    bwd_targets = []
+
+    def _partition_fn(gm, joint_inputs, **kwargs):
+        _remove_record_function_nodes(gm)
+        _force_save_unsafe_recompute(gm)
+        fw_module, bw_module = min_cut_rematerialization_partition(gm, joint_inputs, **kwargs)
+        bwd_targets.extend(n.target for n in bw_module.graph.nodes if n.op == "call_function")
+        return fw_module, bw_module
+
+    def _step(x, w):
+        with torch.profiler.record_function("step"):
+            h = torch.sin(x @ w)  # (B, H, T, F)
+            h = h * torch.bernoulli(torch.full_like(h, 0.5))
+            h, _ = torch.ops.aten.native_dropout(h, 0.5, True)
+            hw = h @ w
+            q, k, v = torch.sin(hw), torch.cos(hw), torch.tanh(hw)
+            att, _ = torch.ops.aten._scaled_dot_product_flash_attention_for_cpu(q, k, v)  # (B, H, T, F)
+            return (att @ w).sum()
+
+    x = torch.randn(2, 2, 8, 16)
+    w = torch.randn(16, 16, requires_grad=True)
+    for partitioner_opts in (
+        {"activation_memory_budget": 1.0},
+        {"activation_memory_budget": 0.5},
+        {"activation_memory_budget": 0.1},
+        {"aggressive_recomputation": True},
+    ):
+        bwd_targets.clear()
+        with torch._functorch.config.patch(**partitioner_opts):
+            f = aot_function(_step, fw_compiler=nop, bw_compiler=nop, partition_fn=_partition_fn)
+            f(x, w).backward()
+        assert bwd_targets, partitioner_opts
+        for target in bwd_targets:
+            if isinstance(target, torch._ops.OpOverload):
+                assert torch.Tag.nondeterministic_seeded not in target.tags, (partitioner_opts, target)
+            assert target is not torch.ops.aten.tanh.default, (partitioner_opts, target)
+
+
 def test_all_reduce_sum_traces():
     """
     the differentiable all-reduce (the synchronized BatchNorm statistics go through it) traces under AOT autograd:
