@@ -338,7 +338,7 @@ def test_apply_rope():
     )
 
 
-def test_rope_causal_self_att():
+def _check_rope_causal_self_att_vs_hf(*, rope_base: float = 10_000.0):
     import torch
     from returnn.util.pprint import pprint
     from returnn.util.debug import PyTracer, check_py_traces_rf_to_pt_equal
@@ -362,6 +362,7 @@ def test_rope_causal_self_att():
         num_hidden_layers=2,
         num_attention_heads=2,
         max_position_embeddings=128,
+        rope_theta=rope_base,
     )
 
     model_hf = LlamaAttention(config, layer_idx=0)
@@ -377,6 +378,7 @@ def test_rope_causal_self_att():
         key_dim_total=model_dim,
         value_dim_total=model_dim,
         with_bias=False,
+        rope_base=rope_base,
     )
     import_params_hf_llama_att_to_rf_rotary_att(model_hf, model_rf)
 
@@ -509,6 +511,14 @@ def test_rope_causal_self_att():
     print("  all matched!")
 
 
+def test_rope_causal_self_att():
+    _check_rope_causal_self_att_vs_hf()
+
+
+def test_rope_causal_self_att_rope_base():
+    _check_rope_causal_self_att_vs_hf(rope_base=1_000_000.0)
+
+
 def test_causal_self_att_variants_single_step_vs_full_seq():
     from returnn.tensor import single_step_dim
 
@@ -562,10 +572,18 @@ def test_causal_self_att_variants_single_step_vs_full_seq():
     def _make_rope_causal_self_att(**_kwargs):
         return rf.RotaryPosCausalSelfAttention(**common_opts)
 
+    def _make_rope_causal_self_att_rope_base(**_kwargs):
+        return rf.RotaryPosCausalSelfAttention(**common_opts, rope_base=1_000_000.0)
+
     def _make_rel_pos_causal_self_att(**_kwargs):
         return rf.RelPosCausalSelfAttention(**common_opts)
 
-    models = [_make_causal_self_att, _make_rope_causal_self_att, _make_rel_pos_causal_self_att]
+    models = [
+        _make_causal_self_att,
+        _make_rope_causal_self_att,
+        _make_rope_causal_self_att_rope_base,
+        _make_rel_pos_causal_self_att,
+    ]
 
     for get_model in models:
         print("> Testing model:", get_model.__name__)
