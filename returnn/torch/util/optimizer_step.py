@@ -49,6 +49,8 @@ The graph records the addresses of all params, grads, state tensors and lrs.
 When any of them is replaced (e.g. the grads were set to None, or the optimizer state was loaded),
 the graph is recaptured (checked on every step). The compiled step takes all of them as inputs,
 so it is only retraced when their shapes, dtypes or the state layout change.
+With torch >= 2.12, Inductor's on-disk cache stores the compiled step for later processes,
+see "Compile cache" in :mod:`returnn.torch.util.graph_capture`.
 
 Requirements (asserted): one CUDA device for all params, no closure, no grad scaler.
 The set of params with grads must stay fixed.
@@ -146,7 +148,10 @@ class OptimizerStep:
         if not self._compiled_warm:
             # the first call traces (fake tensors, no update), compiles and autotunes, then updates;
             # all outside of any capture
-            self._compiled_fn(inputs)
+            from .graph_capture import inductor_disk_cache_ctx
+
+            with inductor_disk_cache_ctx():
+                self._compiled_fn(inputs)
             self._compiled_warm = True
             return
         if not self._capture:
@@ -313,7 +318,13 @@ class OptimizerStep:
 
         # keep_inference_input_mutations: the updates stay in the compiled graph (in place),
         # instead of copies back into the inputs after it
-        return aot_function(step_core, fw_compiler=inductor_fw_compiler(), keep_inference_input_mutations=True)
+        return aot_function(
+            step_core,
+            fw_compiler=inductor_fw_compiler(),
+            keep_inference_input_mutations=True,
+            # all inputs: static shapes also with the shape env of inductor_disk_cache_ctx
+            num_params_buffers=len(self._inputs()),
+        )
 
     def _capture_graph(self, inputs: List[torch.Tensor]):
         graph = torch.cuda.CUDAGraph()

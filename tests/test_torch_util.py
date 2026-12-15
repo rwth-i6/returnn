@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import _setup_test_env  # noqa
 
-from typing import Optional, Tuple
+from typing import Optional, Any, Tuple, List, Dict
 import os
 import sys
 import unittest
@@ -689,6 +689,8 @@ def test_depthwise_conv1d_triton_kernel_grad():
         ((3, 20, 70), 32, 15, 16, f32, f32, small_blocks),
         ((3, 20, 70), 32, 0, 16, f32, f32, small_blocks),
         ((920, 24, 1024), 32, 0, 16, bf16, bf16, None),
+        ((3, 1500, 300), 7, 3, 3, f32, f32, None),
+        ((1, 4500, 300), 32, 15, 16, bf16, bf16, None),
     ]
     for shape, width, pad_l, pad_r, x_dtype, w_dtype, blocks in cases:
         n_batch, n_time, n_chan = shape
@@ -715,6 +717,85 @@ def test_depthwise_conv1d_triton_kernel_grad():
             torch.testing.assert_close(g.float(), t.grad.float(), **t_tol)
 
 
+def test_depthwise_conv1d_triton_row_bounds():
+    """
+    with row bounds the sequences of a packed buffer are padded each on its own,
+    bit-exact to the same sequences with zero frames between them, also traced
+    """
+    if not torch.cuda.is_available():
+        raise unittest.SkipTest("needs CUDA")
+    try:
+        from returnn.torch.util import depthwise_conv_triton as m
+    except ImportError as exc:
+        raise unittest.SkipTest(f"triton not available ({exc})")
+    from functorch.compile import aot_function, nop
+
+    gen = torch.Generator(device="cpu").manual_seed(13)
+    f32, bf16 = torch.float32, torch.bfloat16
+    # the frames after every sequence: 3 frames between two slack runs, 20 and 1 without a frame between them
+    lens, slack, n_chan, tail = [45, 0, 3, 20, 1, 33], [0, 2, 2, 0, 3, 0], 70, 37
+    nan = float("nan")
+    for width, dtype, blocks in [(32, bf16, None), (5, f32, (16, 32, 4, 32))]:
+        pad_l, gap = (width - 1) // 2, width // 2
+        gaps = [gap] * len(lens)
+        opts = {"blocks": blocks} if blocks else {}
+
+        def _buffer(seqs, gaps_, junk):
+            parts = [part for seq, n in zip(seqs, gaps_) for part in (seq, seq.new_full((n, n_chan), junk))]
+            return torch.cat(parts + [seqs[0].new_full((tail, n_chan), junk)]).to("cuda", dtype)[None]
+
+        def _starts(gaps_):
+            return [sum(lens[:i]) + sum(gaps_[:i]) for i in range(len(lens))]
+
+        def _rows(gaps_):
+            return torch.cat([torch.arange(s, s + n) for s, n in zip(_starts(gaps_), lens)]).cuda()
+
+        x_seqs = [torch.randn(n, n_chan, generator=gen) for n in lens]
+        d_seqs = [torch.randn(n, n_chan, generator=gen) for n in lens]
+        w = (torch.randn(n_chan, width, generator=gen) * 0.3).to("cuda", dtype).requires_grad_(True)
+        bias = torch.randn(n_chan, generator=gen).cuda().requires_grad_(True)
+        # the reference: zero frames between the sequences and after them, as many as the filter reaches
+        x_gap = _buffer(x_seqs, gaps, 0.0).requires_grad_(True)
+        out_gap = m.depthwise_conv1d(x_gap, w, bias, pad_l=pad_l, n_time_out=x_gap.shape[1], **opts)
+        grads_gap = torch.autograd.grad(out_gap, (x_gap, w, bias), _buffer(d_seqs, gaps, 0.0))
+        # packed, with NaN in the frames outside the sequences, in the input and in the output gradient
+        x = _buffer(x_seqs, slack, nan).requires_grad_(True)
+        d_out = _buffer(d_seqs, slack, nan)
+        n_time, rows, rows_gap, starts = x.shape[1], _rows(slack), _rows(gaps), _starts(slack)
+        row_lo, row_hi = (torch.zeros(n_time, dtype=torch.int32, device="cuda") for _ in range(2))
+        row_lo[rows] = torch.tensor([s for s, n in zip(starts, lens) for _ in range(n)]).int().cuda()
+        row_hi[rows] = torch.tensor([s + n for s, n in zip(starts, lens) for _ in range(n)]).int().cuda()
+        junk = torch.ones(n_time, dtype=torch.bool, device="cuda")
+        junk[rows] = False
+
+        def _conv(x_, w_, bias_, lo, hi):
+            return m.depthwise_conv1d(x_, w_, bias_, pad_l=pad_l, n_time_out=n_time, row_lo=lo, row_hi=hi, **opts)
+
+        def _loss(x_, w_, bias_, lo, hi, d_out_):
+            return (_conv(x_, w_, bias_, lo, hi).float() * d_out_.float()).sum()
+
+        out = _conv(x, w, bias, row_lo, row_hi)
+        assert out.dtype == dtype and torch.equal(out[0, rows], out_gap[0, rows_gap]), (width, dtype)
+        assert not out[0, junk].any(), (width, dtype)
+        # the second reference: torch conv1d on every sequence alone
+        seq_slices = [slice(s, s + n) for s, n in zip(starts, lens) if n]
+        seqs_padded = [torch.nn.functional.pad(x[0, s].float().T[None], (pad_l, width - 1 - pad_l)) for s in seq_slices]
+        w_torch = w.float()[:, None, :]
+        ref = torch.cat([torch.nn.functional.conv1d(seq, w_torch, bias, groups=n_chan)[0].T for seq in seqs_padded])
+        tight = {"rtol": 1e-4, "atol": 1e-4}
+        tol = tight if dtype == f32 else {"rtol": 2e-2, "atol": 2e-2}
+        torch.testing.assert_close(out[0, rows].float(), ref, **tol)
+        grads_ref = torch.autograd.grad((ref * d_out[0, rows].float()).sum(), (x, w, bias))
+        for loss in (_loss, aot_function(_loss, fw_compiler=nop, bw_compiler=nop)):
+            gx, gw, gb = torch.autograd.grad(loss(x, w, bias, row_lo, row_hi, d_out), (x, w, bias))
+            assert torch.equal(gx[0, rows], grads_gap[0][0, rows_gap]) and not gx[0, junk].any(), (width, dtype)
+            for g, g_ref, g_tol in zip((gx, gw, gb), grads_ref, (tol, tol, tight)):
+                torch.testing.assert_close(g.float(), g_ref.float(), **g_tol)
+            # the row reduction is split by the buffer length, so the summation order differs
+            torch.testing.assert_close(gw.float(), grads_gap[1].float(), rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(gb, grads_gap[2], rtol=1e-4, atol=1e-4)
+
+
 def test_depthwise_conv1d_triton_guards():
     """a frozen filter skips the weight gradient kernel, second derivatives and invalid blocks or dtypes raise"""
     if not torch.cuda.is_available():
@@ -727,7 +808,7 @@ def test_depthwise_conv1d_triton_guards():
 
     x = torch.randn(2, 9, 8, device="cuda", requires_grad=True)
     w = torch.randn(8, 3, device="cuda")
-    with mock.patch.object(m.kernels, "dw_bwd_dw") as dw_kernel:
+    with mock.patch.object(m.kernels, "dw_bwd_dw_window") as dw_kernel:
         m.depthwise_conv1d(x, w, None, pad_l=1, n_time_out=9).sum().backward()
     assert not dw_kernel.mock_calls and x.grad is not None, dw_kernel.mock_calls
     w.requires_grad_(True)
@@ -749,7 +830,7 @@ def test_depthwise_conv1d_triton_guards():
 
 
 def test_depthwise_conv1d_triton_short_window_row_kernels():
-    """a window no longer than the filter runs the row loops for the forward and the input gradient, not the tap loops"""
+    """a window no longer than the filter runs the row loops for the forward and the input gradient"""
     if not torch.cuda.is_available():
         raise unittest.SkipTest("needs CUDA")
     try:
@@ -760,9 +841,9 @@ def test_depthwise_conv1d_triton_short_window_row_kernels():
 
     x = torch.randn(4, 24, 64, device="cuda", requires_grad=True)
     w = torch.randn(64, 32, device="cuda")
-    with mock.patch.object(m.kernels, "dw_fwd") as fwd_taps, mock.patch.object(m.kernels, "dw_bwd_dx") as dx_taps:
+    with mock.patch.object(m.kernels, "dw_fwd_window") as fwd, mock.patch.object(m.kernels, "dw_bwd_dx_window") as dx:
         m.depthwise_conv1d(x, w, None, pad_l=0, n_time_out=9).sum().backward()
-    assert not fwd_taps.mock_calls and not dx_taps.mock_calls, (fwd_taps.mock_calls, dx_taps.mock_calls)
+    assert not fwd.mock_calls and not dx.mock_calls, (fwd.mock_calls, dx.mock_calls)
     assert x.grad is not None
 
 
@@ -777,7 +858,7 @@ def test_depthwise_conv1d_triton_weight_grad_scratch_independent_of_rows():
 
     import gc
 
-    blocks = (m.kernels.BLOCK_R_CONV, m.kernels.BLOCK_C_CONV, m.kernels.BLOCK_R_DW, m.kernels.BLOCK_C_DW)
+    blocks = (m.kernels.BLOCK_R_WINDOW, m.kernels.BLOCK_C_WINDOW) * 2
     peaks = []
     for n_batch in (500, 2000):
         x = torch.randn(n_batch, 24, 256, device="cuda", dtype=torch.bfloat16)
@@ -841,3 +922,283 @@ def test_ctc_fsa_cache_traced_step():
     after = native_op.get_ctc_fsa_fast_bw(**kwargs)
     assert not isinstance(after[0], FakeTensor), "no trace-time FSA leaks out"
     torch.testing.assert_close(after, eager)
+
+
+def _graph_capture_looped_step(*, feat: int, graph_opts: Dict[str, Any]):
+    """
+    A shared block applied a variable number of times, as in mixed-depth training,
+    with the number of passes from the step variant of torch_cuda_graph, 4 without variants.
+
+    :return: the captured train step; the block weight and bias; the step variants the model saw
+    """
+    import returnn.frontend as rf
+    from returnn.tensor import Tensor, TensorDict, Dim, batch_dim
+    from returnn.torch.frontend.bridge import rf_module_to_pt_module
+    from returnn.torch.util.graph_capture import GraphCapturedTrainStep, current_step_variant
+
+    rf.select_backend_torch()
+    time_dim = Dim(None, name="time")  # fresh per test: the capacity gets set on it
+    feat_dim = Dim(feat, name="feat")
+    variants_seen = []
+
+    class _Model(rf.Module):
+        def __init__(self):
+            super().__init__()
+            self.block = rf.Linear(feat_dim, feat_dim)
+
+        def __call__(self, x: Tensor) -> Tensor:
+            passes = current_step_variant()
+            variants_seen.append(passes)
+            if passes is None:
+                passes = 4
+            for _ in range(passes):
+                x = x + rf.tanh(self.block(x))
+            return x
+
+    model = _Model()
+    pt_model = rf_module_to_pt_module(model).to("cuda")
+
+    def _run_step(extern_data: TensorDict, *, step: Tensor):
+        rf.init_train_step_run_ctx(train_flag=True, step=step)
+        with rf.set_default_device_ctx("cuda"):
+            out = model(extern_data["data"])
+            rf.reduce_sum(out * out, axis=out.dims).mark_as_loss("loss")
+
+    step_ = GraphCapturedTrainStep(
+        opts={"mask_padding_seqs": True, "compile": True, **graph_opts},
+        extern_data_template=TensorDict(
+            {"data": Tensor("data", dims=[batch_dim, time_dim, feat_dim], dtype="float32")}
+        ),
+        device="cuda",
+        float_dtype=None,
+        params=list(pt_model.parameters()),
+        run_step=_run_step,
+        rf_params=list(model.parameters()),
+    )
+    return step_, (model.block.weight.raw_tensor, model.block.bias.raw_tensor), variants_seen
+
+
+def _graph_capture_looped_ref_loss(
+    data: torch.Tensor, seq_lens: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, *, passes: int
+) -> torch.Tensor:
+    """plain torch reference of the step of :func:`_graph_capture_looped_step`, in the dtype of the weight"""
+    x = data.to(weight)
+    for _ in range(passes):
+        x = x + torch.tanh(x @ weight + bias)
+    mask = torch.arange(x.shape[1], device=x.device)[None, :] < seq_lens.to(x.device)[:, None]
+    return (x.square() * mask[:, :, None]).sum()
+
+
+def test_graph_capture_step_variants():
+    """
+    torch_cuda_graph "variants": every step replays the graph of the selected variant.
+    Per step, loss and grads match a float64 reference with that number of passes, and a second replay exactly.
+    The grads stay in the same buffers for all variants, so a captured optimizer step is captured only once,
+    and the params after the mixed steps match an eager training over the same sequence of pass counts.
+    """
+    if not torch.cuda.is_available():
+        raise unittest.SkipTest("needs CUDA")
+    from returnn.torch.util.graph_capture import current_step_variant
+    from returnn.torch.util.optimizer_step import OptimizerStep
+
+    passes_per_step = [4, 1, 2, 2, 1, 4, 2, 1]
+    seq_lens_per_step: List[List[int]] = [[11, 5, 8], [3, 9], [7, 7, 2], [10], [6, 11, 1], [4, 8], [9, 2, 5], [11, 3]]
+
+    def _select(*, global_train_step: int, **_kwargs) -> int:
+        return passes_per_step[global_train_step]
+
+    step, params, variants_seen = _graph_capture_looped_step(
+        feat=7,
+        graph_opts={
+            "batch_size_bound": 3,
+            "dim_capacity": {"data": 11},
+            "variants": {"values": [1, 2, 4], "select": _select},
+        },
+    )
+    try:
+        opt_step = OptimizerStep(optimizer=torch.optim.AdamW(params, lr=1e-3, capturable=True), opts={"compile": False})
+        ref_params = [p.detach().clone().requires_grad_() for p in params]
+        ref_opt = torch.optim.AdamW(ref_params, lr=1e-3, capturable=True)
+        grad_ptrs = [p.grad.data_ptr() for p in params]
+        rng = torch.Generator()
+        rng.manual_seed(42)
+        for i, (passes, seq_lens) in enumerate(zip(passes_per_step, seq_lens_per_step)):
+            data = torch.randn(len(seq_lens), max(seq_lens), 7, generator=rng)
+            seq_lens = torch.tensor(seq_lens, dtype=torch.int32)
+            batch = {"data": data, "data:seq_len": seq_lens}
+            res = []
+            for _ in range(2):
+                ctx = step.run_train_step(batch, global_train_step=i)
+                res.append([ctx.losses["loss"].get_summed_loss().raw_tensor.clone()] + [p.grad.clone() for p in params])
+            assert all(torch.equal(a, b) for a, b in zip(*res)), f"step {i}: replays differ"
+            assert [p.grad.data_ptr() for p in params] == grad_ptrs
+            assert current_step_variant() is None
+            params64 = [p.detach().double().requires_grad_() for p in params]
+            loss_ref = _graph_capture_looped_ref_loss(data.cuda(), seq_lens, *params64, passes=passes)
+            refs = [loss_ref.detach()] + list(torch.autograd.grad(loss_ref, params64))
+            for name, x, x_ref in zip(["loss", "weight", "bias"], res[0], refs):
+                torch.testing.assert_close(
+                    x,
+                    x_ref.float(),
+                    rtol=1e-4,
+                    atol=1e-4 * float(x_ref.abs().max()),
+                    msg=lambda m: f"step {i}, {passes} passes, {name}: {m}",
+                )
+            opt_step.step()
+            ref_opt.zero_grad()
+            _graph_capture_looped_ref_loss(data.cuda(), seq_lens, *ref_params, passes=passes).backward()
+            ref_opt.step()
+        assert set(variants_seen) == {1, 2, 4}, variants_seen
+        assert opt_step._num_captures == 1
+        for name, p, p_ref in zip(["weight", "bias"], params, ref_params):
+            torch.testing.assert_close(p, p_ref, rtol=1e-4, atol=1e-4, msg=lambda m: f"{name}: {m}")
+    finally:
+        step.release()
+
+
+@unittest.skipIf(torch.__version__ < (2, 12), "the compiled step is only cached with torch >= 2.12")
+def test_graph_capture_step_variants_inductor_disk_cache():
+    """
+    torch_cuda_graph "variants": the second compile of the same variants is a hit in Inductor's on-disk cache
+    for the program of every variant, and the cached programs give exactly the same loss and grads.
+    """
+    if not torch.cuda.is_available():
+        raise unittest.SkipTest("needs CUDA")
+    import tempfile
+    from unittest import mock
+
+    # noinspection PyProtectedMember
+    from torch._dynamo.utils import counters
+
+    values = [1, 2, 4]
+
+    def _select(*, global_train_step: int, **_kwargs) -> int:
+        return values[global_train_step]
+
+    def _counters() -> Tuple[int, ...]:
+        return tuple(
+            counters["inductor"][f"fxgraph_cache_{kind}"] + counters["aot_autograd"][f"autograd_cache_{kind}"]
+            for kind in ["miss", "hit", "bypass"]
+        )
+
+    rng = torch.Generator()
+    rng.manual_seed(42)
+    batch = {"data": torch.randn(3, 11, 7, generator=rng), "data:seq_len": torch.tensor([11, 5, 8], dtype=torch.int32)}
+    init_params = None
+    res = []
+    stats = [_counters()]
+    with tempfile.TemporaryDirectory(prefix="inductor-disk-cache-test-") as cache_dir:
+        with mock.patch.dict(os.environ, {"TORCHINDUCTOR_CACHE_DIR": cache_dir}):
+            for _ in range(2):
+                step, params, _ = _graph_capture_looped_step(
+                    feat=7,
+                    graph_opts={
+                        "batch_size_bound": 3,
+                        "dim_capacity": {"data": 11},
+                        "variants": {"values": values, "select": _select},
+                    },
+                )
+                try:
+                    with torch.no_grad():
+                        if init_params is None:
+                            init_params = [p.clone() for p in params]
+                        for p, p_init in zip(params, init_params):
+                            p.copy_(p_init)
+                    res.append([])
+                    for i in range(len(values)):
+                        ctx = step.run_train_step(batch, global_train_step=i)
+                        res[-1].append(ctx.losses["loss"].get_summed_loss().raw_tensor.clone())
+                        res[-1] += [p.grad.clone() for p in params]
+                finally:
+                    step.release()
+                stats.append(_counters())
+    (miss0, hit0, bypass0), (miss1, hit1, _), (miss2, hit2, bypass2) = stats
+    assert bypass2 == bypass0, stats
+    assert miss1 - miss0 >= len(values) and hit1 == hit0, stats
+    assert miss2 == miss1 and hit2 - hit1 >= len(values), stats
+    assert all(torch.equal(a, b) for a, b in zip(*res)), "loss or grads differ with the cached programs"
+
+
+def test_graph_capture_step_variants_shared_pool():
+    """
+    torch_cuda_graph "variants": the graphs of all variants share one pool,
+    about as large as the pool of the largest variant alone, not the sum over the variants.
+    """
+    if not torch.cuda.is_available():
+        raise unittest.SkipTest("needs CUDA")
+    from returnn.torch.util.graph_capture import graph_pools_reserved
+
+    def _select(*, global_train_step: int, **_kwargs) -> int:
+        return 1 + global_train_step % 4
+
+    batch = {"data": torch.randn(16, 1024, 256), "data:seq_len": torch.full([16], 1024, dtype=torch.int32)}
+    pools = {}
+    for name, opts in [("single", {}), ("variants", {"variants": {"values": [1, 2, 3, 4], "select": _select}})]:
+        # the traced step with eager kernels, Inductor would only add compile time here
+        step, _, _ = _graph_capture_looped_step(
+            feat=256,
+            graph_opts={"batch_size_bound": 16, "dim_capacity": {"data": 1024}, "debug_aot_eager": True, **opts},
+        )
+        try:
+            step.run_train_step(batch, global_train_step=0)
+            pools[name] = graph_pools_reserved()
+        finally:
+            step.release()
+    assert 0 < pools["single"] and pools["variants"] < 1.25 * pools["single"], pools
+
+
+def test_cuda_graph_capture_no_garbage_collection():
+    """
+    No automatic garbage collection inside a capture:
+    it would run finalizers there, and a finalizer can make capture-unsafe CUDA calls
+    (e.g. ``CompiledKernel.__del__`` of Triton >= 3.8 unloads the CUDA module), which invalidate the capture.
+    The collector is back in its previous state after the capture, also when the capture raises.
+    """
+    import gc
+    from returnn.torch.util.capture_lock import cuda_graph_capture
+
+    if not torch.cuda.is_available():
+        raise unittest.SkipTest("needs CUDA")
+    state = {"capturing": False}
+    finalized = []  # per finalizer: whether it ran during the capture
+
+    class _Garbage:
+        def __init__(self):
+            self.cycle = self
+
+        def __del__(self):
+            finalized.append(state["capturing"])
+
+    class _Error(Exception):
+        pass
+
+    x = torch.zeros(8, device="cuda")
+    gc_was_enabled = gc.isenabled()
+    try:
+        for gc_enabled in [True, False]:
+            (gc.enable if gc_enabled else gc.disable)()
+            finalized.clear()
+            x.zero_()
+            graph = torch.cuda.CUDAGraph()
+            with cuda_graph_capture(graph):
+                state["capturing"] = True
+                _Garbage()
+                junk = [[i] for i in range(100_000)]  # enough container allocations for automatic collections
+                x.add_(1)
+                state["capturing"] = False
+            assert gc.isenabled() == gc_enabled
+            del junk
+            gc.collect()
+            assert finalized == [False], f"gc enabled {gc_enabled}: finalizer during the capture: {finalized}"
+            graph.replay()
+            assert torch.equal(x.cpu(), torch.ones(8))
+
+            try:
+                with cuda_graph_capture(torch.cuda.CUDAGraph()):
+                    x.add_(1)
+                    raise _Error()
+            except _Error:
+                pass
+            assert gc.isenabled() == gc_enabled
+    finally:
+        (gc.enable if gc_was_enabled else gc.disable)()

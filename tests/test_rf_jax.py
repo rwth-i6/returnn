@@ -1662,6 +1662,73 @@ def test_ctc_loss_packed_leading_gap_grad():
         assert (rows == 0).all(), grad
 
 
+def _ctc_loss_packed_gapped_opts():
+    return dict(
+        seq_starts=jnp.asarray(numpy.array([1, 9, 11, 17], dtype="int32")),  # gaps between the seqs
+        logits_seq_lens=jnp.asarray(numpy.array([7, 1, 5, 4], dtype="int32")),
+        max_seq_len=7,
+        targets=jnp.asarray(numpy.array([[1, 1, 2], [3, 0, 0], [0, 0, 0], [2, 4, 4]], dtype="int32")),
+        targets_seq_lens=jnp.asarray(numpy.array([3, 1, 0, 3], dtype="int32")),
+        blank_index=5,
+    )
+
+
+def test_ctc_loss_packed_gather_kernels():
+    """
+    :func:`ctc_loss_packed` with ``gather_kernels`` (:class:`returnn.native_op.FastBaumWelchPackedGatherOp`)
+    gives the loss and the gradient of :class:`returnn.native_op.FastBaumWelchPackedOp`.
+    """
+    import jax
+    from returnn.jax.util.native_op import ctc_loss_packed
+
+    _rf_jax()
+    logits = jnp.asarray(numpy.random.RandomState(3).randn(23, 6).astype("float32"))
+    opts = _ctc_loss_packed_gapped_opts()
+    res = {}
+    for gather_kernels in (False, True):
+        loss, vjp = jax.vjp(lambda x: ctc_loss_packed(logits=x, gather_kernels=gather_kernels, **opts), logits)
+        (grad,) = vjp(jnp.ones_like(loss))
+        res[gather_kernels] = (numpy.asarray(loss), numpy.asarray(grad))
+    loss_ref, grad_ref = res[False]
+    assert numpy.isfinite(loss_ref).all() and (grad_ref != 0).any(), res
+    loss, grad = res[True]
+    numpy.testing.assert_allclose(loss, loss_ref, rtol=1e-5, atol=1e-5)
+    numpy.testing.assert_allclose(grad, grad_ref, rtol=1e-4, atol=1e-5)
+
+
+def test_ctc_loss_packed_gather_kernels_config_option():
+    """behavior version 39 or the option ``jax_ctc_packed_gather_kernels`` selects the op, the argument overrides"""
+    from unittest import mock
+    from returnn import native_op
+    from returnn.config import Config, global_config_ctx
+    from returnn.jax.util import native_op as jax_native_op
+    from returnn.jax.util.native_op import ctc_loss_packed
+
+    _rf_jax()
+    logits = jnp.asarray(numpy.random.RandomState(3).randn(23, 6).astype("float32"))
+    opts = _ctc_loss_packed_gapped_opts()
+    used = {}
+    behavior_version_orig_state = BehaviorVersion._get_state()
+    try:
+        for name, version, config, kwargs in [
+            ("bhv38", 38, {}, {}),
+            ("bhv39", 39, {}, {}),
+            ("option_on", 38, {"jax_ctc_packed_gather_kernels": True}, {}),
+            ("option_off", 39, {"jax_ctc_packed_gather_kernels": False}, {}),
+            ("arg_off", 39, {"jax_ctc_packed_gather_kernels": True}, {"gather_kernels": False}),
+            ("arg_on", 38, {"jax_ctc_packed_gather_kernels": False}, {"gather_kernels": True}),
+        ]:
+            BehaviorVersion._reset()
+            BehaviorVersion.set(version)
+            make_op_mock = mock.patch.object(jax_native_op, "make_op", side_effect=jax_native_op.make_op)
+            with global_config_ctx(Config(config)), make_op_mock as make_op:
+                ctc_loss_packed(logits=logits, **opts, **kwargs)
+            used[name] = [call.args[0] for call in make_op.call_args_list].count(native_op.FastBaumWelchPackedGatherOp)
+    finally:
+        BehaviorVersion._reset(behavior_version_orig_state)
+    assert used == {"bhv38": 0, "bhv39": 1, "option_on": 1, "option_off": 0, "arg_off": 0, "arg_on": 1}, used
+
+
 def test_checkpoint_is_ocdbt_and_compact():
     """
     Checkpoints must use OCDBT: 18 inodes vs 513 at 169 arrays, ~3.6k vs ~103k over 100 epochs.
@@ -2865,7 +2932,7 @@ def test_causal_self_att_bounded_cache_in_while_loop():
 def test_depthwise_conv1d_triton_matches_xla():
     """
     the Triton depthwise conv on the kernels shared with the torch backend, against XLA's grouped conv,
-    values and both gradients, for the tap loops, the row loops of a window shorter than the filter and bf16.
+    values and both gradients, for the window kernels, the row loops of a window shorter than the filter and bf16.
     Needs a GPU and jax_triton, run with JAX_PLATFORMS=cuda
     """
     pytest.importorskip("jax_triton")
@@ -2874,8 +2941,11 @@ def test_depthwise_conv1d_triton_matches_xla():
     from returnn.jax.util import depthwise_conv_triton
 
     key = jax.random.PRNGKey(3)
-    n_chan = 70
-    for n_time, width, dtype in ((1021, 32, jnp.float32), (20, 32, jnp.float32), (3000, 5, jnp.bfloat16)):
+    for n_time, n_chan, width, dtype in (
+        (1021, 70, 32, jnp.float32),
+        (20, 70, 32, jnp.float32),
+        (3000, 300, 5, jnp.bfloat16),
+    ):
         key, kx, kw, kg = jax.random.split(key, 4)
         x = jax.random.normal(kx, (n_time, n_chan)).astype(dtype)
         w = (jax.random.normal(kw, (width, n_chan)) * 0.3).astype(dtype)
@@ -2907,3 +2977,72 @@ def test_depthwise_conv1d_triton_matches_xla():
             numpy.testing.assert_allclose(
                 numpy.asarray(grad, dtype=numpy.float32), numpy.asarray(ref_grad, dtype=numpy.float32), **tol
             )
+
+
+def test_sdpa_varlen_triton_grad():
+    """
+    the packed Triton attention kernels, cross-attention and causal self-attention:
+    float32 gradients against a dense reference,
+    bfloat16 and float16 gradients against the float32 kernel.
+    Needs a GPU and jax_triton, run with JAX_PLATFORMS=cuda
+    """
+    pytest.importorskip("jax_triton")
+    if jax.default_backend() != "gpu":
+        pytest.skip("needs a GPU")
+    from returnn.jax.util.sdpa_varlen_triton import sdpa_varlen
+
+    def _kernel_grads(dtype, q, k, v, d_out, statics):
+        def _loss(q_, k_, v_):
+            out = sdpa_varlen(q_, k_, v_, *statics, 0.0, 999, None)
+            assert out.dtype == dtype
+            return jnp.sum(out.astype(jnp.float32) * d_out)
+
+        return jax.grad(_loss, argnums=(0, 1, 2))(q.astype(dtype), k.astype(dtype), v.astype(dtype))
+
+    def _dense_loss(q, k, v, d_out, starts_q, lens_q, starts_k, lens_k, is_causal):
+        loss = 0.0
+        for q0, q_len, k0, k_len in zip(starts_q, lens_q, starts_k, lens_k):
+            s = jnp.einsum("ihd,jhd->hij", q[q0 : q0 + q_len], k[k0 : k0 + k_len]) * q.shape[-1] ** -0.5
+            if is_causal:
+                s = jnp.where(jnp.arange(q_len)[:, None] >= jnp.arange(k_len)[None, :], s, -jnp.inf)
+            out = jnp.einsum("hij,jhd->ihd", jax.nn.softmax(s, axis=-1), v[k0 : k0 + k_len])
+            loss = loss + jnp.sum(out * d_out[q0 : q0 + q_len])
+        return loss
+
+    def _assert_close(grads, ref_grads, max_rel_diff, info):
+        for i, (grad, ref_grad) in enumerate(zip(grads, ref_grads)):
+            grad, ref_grad = numpy.asarray(grad, dtype=numpy.float32), numpy.asarray(ref_grad, dtype=numpy.float32)
+            rel_diff = numpy.linalg.norm(grad - ref_grad) / numpy.linalg.norm(ref_grad)
+            assert rel_diff < max_rel_diff, f"{info}, input {i}: rel diff {rel_diff}, norm {numpy.linalg.norm(grad)}"
+
+    key = jax.random.PRNGKey(5)
+    n_heads, d = 2, 128
+    lens_q = [7, 33, 80]
+    for lens_k, is_causal in [([64, 700, 1600], False), (lens_q, True)]:
+        starts_q = numpy.cumsum([0] + lens_q[:-1]).tolist()
+        starts_k = numpy.cumsum([0] + lens_k[:-1]).tolist()
+        statics = (
+            jnp.asarray(starts_q, dtype=jnp.int32),
+            jnp.asarray(lens_q, dtype=jnp.int32),
+            jnp.asarray(starts_k, dtype=jnp.int32),
+            jnp.asarray(lens_k, dtype=jnp.int32),
+            max(lens_q),
+            max(lens_k),
+            is_causal,
+        )
+        key, kq, kk, kv, kg = jax.random.split(key, 5)
+        # bfloat16 values are exact in all three dtypes, so every kernel gets the same inputs
+        q, k, v = (
+            jax.random.normal(key_, (sum(lens), n_heads, d)).astype(jnp.bfloat16).astype(jnp.float32)
+            for key_, lens in ((kq, lens_q), (kk, lens_k), (kv, lens_k))
+        )
+        d_out = jax.random.normal(kg, q.shape)
+        info = f"kv lens {lens_k}, causal {is_causal}"
+        grads_f32 = _kernel_grads(jnp.float32, q, k, v, d_out, statics)
+        ref_grads = jax.grad(_dense_loss, argnums=(0, 1, 2))(
+            q, k, v, d_out, starts_q, lens_q, starts_k, lens_k, is_causal
+        )
+        _assert_close(grads_f32, ref_grads, 1e-3, f"{info}, float32")
+        for dtype in (jnp.bfloat16, jnp.float16):
+            grads = _kernel_grads(dtype, q, k, v, d_out, statics)
+            _assert_close(grads, grads_f32, 3e-2, f"{info}, {numpy.dtype(dtype).name}")

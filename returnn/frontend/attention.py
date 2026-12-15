@@ -447,21 +447,18 @@ class RotaryPosSelfAttention(SelfAttention):
     Rotary positional encoding (RoPE)-based self attention
     """
 
+    def __init__(self, *args, rope_base: float = 10_000.0, **kwargs):
+        """
+        :param rope_base: RoPE base (theta), e.g. 10_000 (Llama 2), 500_000 (Llama 3), 1_000_000 (Qwen2)
+        """
+        super().__init__(*args, **kwargs)
+        self.rope_base = rope_base
+
     def __call__(self, source: Tensor, *, axis: Dim) -> Tensor:
         """forward"""
         q, k, v = self.forward_qkv(source)
 
-        # Apply RoPE using sinusoidal positional encoding.
-        # Note: base is a bit different in rf.sinusoidal_positional_encoding (like the original)
-        # vs how it's commonly used for RoPE.
-        # log(base) / (dim / 2 - 1) = log(10_000) * 2 / dim
-        # <=> log(base) = log(10_000) * (dim / 2 - 1) * 2 / dim = log(10_000) * (1 - 2 / dim)
-        # <=> base = 10_000 ** (1 - 2 / dim)
-        pos_enc = rf.sinusoidal_positional_encoding(
-            spatial_dim=axis,
-            feat_dim=self.key_dim_per_head,
-            base=10_000 ** (1 - 2 / self.key_dim_per_head.dimension),
-        )  # [T,D]
+        pos_enc = _rope_pos_enc(axis, self.key_dim_per_head, self.rope_base)  # [T,D]
         q = _apply_rope(q, pos_enc, self.key_dim_per_head)
         k = _apply_rope(k, pos_enc, self.key_dim_per_head)
 
@@ -476,6 +473,13 @@ class RotaryPosCausalSelfAttention(CausalSelfAttention):
     """
     Rotary positional encoding (RoPE)-based causal self attention
     """
+
+    def __init__(self, *args, rope_base: float = 10_000.0, **kwargs):
+        """
+        :param rope_base: RoPE base (theta), e.g. 10_000 (Llama 2), 500_000 (Llama 3), 1_000_000 (Qwen2)
+        """
+        super().__init__(*args, **kwargs)
+        self.rope_base = rope_base
 
     def __call__(
         self,
@@ -492,11 +496,7 @@ class RotaryPosCausalSelfAttention(CausalSelfAttention):
             # see the same branch in CausalSelfAttention.__call__ for the full reasoning.
             # The state keeps the original axis and the k after RoPE,
             # see _causal_self_att_step (no-state case).
-            pos_enc = rf.sinusoidal_positional_encoding(
-                spatial_dim=axis,
-                feat_dim=self.key_dim_per_head,
-                base=10_000 ** (1 - 2 / self.key_dim_per_head.dimension),
-            )  # [T,D]
+            pos_enc = _rope_pos_enc(axis, self.key_dim_per_head, self.rope_base)  # [T,D]
             q = _apply_rope(q, pos_enc, self.key_dim_per_head)
             k = _apply_rope(k, pos_enc, self.key_dim_per_head)
             new_state = CausalSelfAttentionState()
@@ -517,26 +517,51 @@ class RotaryPosCausalSelfAttention(CausalSelfAttention):
             if self.proj:
                 output = self.proj(output)
             return output, new_state
-        # The state holds the keys after RoPE, so this call rotates only its own queries and keys,
-        # at their positions after what the state already holds.
-        # Note: base is a bit different in rf.sinusoidal_positional_encoding (like the original)
-        # vs how it's commonly used for RoPE.
-        # log(base) / (dim / 2 - 1) = log(10_000) * 2 / dim
-        # <=> log(base) = log(10_000) * (dim / 2 - 1) * 2 / dim = log(10_000) * (1 - 2 / dim)
-        # <=> base = 10_000 ** (1 - 2 / dim)
-        prev_len = state.accum_axis.get_size_tensor_or_int(device=k.device)
-        if axis == single_step_dim:
-            pos = rf.convert_to_tensor(prev_len, device=k.device) if isinstance(prev_len, int) else prev_len
-        else:
-            pos = rf.combine_bc(rf.range_over_dim(axis, device=k.device), "+", prev_len)
-        pos_enc = rf.sinusoidal_encoding(
-            pos, feat_dim=self.key_dim_per_head, base=10_000 ** (1 - 2 / self.key_dim_per_head.dimension)
-        )  # [...,D]
-        q = _apply_rope(q, pos_enc, self.key_dim_per_head)
-        k = _apply_rope(k, pos_enc, self.key_dim_per_head)
+        # The state holds the keys after RoPE, so this call rotates only its own queries and keys.
+        q, k = _rope_causal_step(q, k, axis=axis, state=state, feat_dim=self.key_dim_per_head, base=self.rope_base)
         k, v, hist_dim, new_state = _causal_self_att_step(k, v, axis=axis, state=state, self=self)
         output = self.attention(q, k, v, kv_axis=hist_dim)
         return output, new_state
+
+
+def _rope_pos_enc(spatial_dim: Dim, feat_dim: Dim, base: float) -> Tensor:
+    """
+    :return: [T,D] RoPE pos enc for :func:`_apply_rope`, with the usual RoPE base (theta) semantics
+    """
+    return rf.sinusoidal_positional_encoding(
+        spatial_dim=spatial_dim, feat_dim=feat_dim, base=_rope_sinusoidal_base(feat_dim, base)
+    )
+
+
+def _rope_sinusoidal_base(feat_dim: Dim, base: float) -> float:
+    # Note: base is a bit different in rf.sinusoidal_positional_encoding (like the original)
+    # vs how it's commonly used for RoPE.
+    # log(b) / (dim / 2 - 1) = log(base) * 2 / dim
+    # <=> log(b) = log(base) * (dim / 2 - 1) * 2 / dim = log(base) * (1 - 2 / dim)
+    # <=> b = base ** (1 - 2 / dim)
+    return base ** (1 - 2 / feat_dim.dimension)
+
+
+def _rope_causal_step(
+    q: Tensor, k: Tensor, *, axis: Dim, state: CausalSelfAttentionState, feat_dim: Dim, base: float
+) -> Tuple[Tensor, Tensor]:
+    """
+    RoPE for the stepwise (or continued) causal self-attention, before :func:`_causal_self_att_step`,
+    at the positions after what the state already holds.
+
+    :param q: [...,axis,D] or [...,D] for single step
+    :param k: [...,axis,D] or [...,D] for single step, only the new keys
+    :return: rotated q, k
+    """
+    prev_len = state.accum_axis.get_size_tensor_or_int(device=k.device)
+    if axis == single_step_dim:
+        pos = rf.convert_to_tensor(prev_len, device=k.device) if isinstance(prev_len, int) else prev_len
+    else:
+        pos = rf.combine_bc(rf.range_over_dim(axis, device=k.device), "+", prev_len)
+    pos_enc = rf.sinusoidal_encoding(pos, feat_dim=feat_dim, base=_rope_sinusoidal_base(feat_dim, base))  # [...,D]
+    q = _apply_rope(q, pos_enc, feat_dim)
+    k = _apply_rope(k, pos_enc, feat_dim)
+    return q, k
 
 
 def _apply_rope(x: Tensor, pos_enc: Tensor, feat_dim: Dim) -> Tensor:
