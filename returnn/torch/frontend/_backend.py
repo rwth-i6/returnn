@@ -2848,26 +2848,8 @@ class TorchBackend(Backend[torch.Tensor]):
         # See https://github.com/pytorch/pytorch/blob/c263bd43/torch/nn/modules/rnn.py#L107.
         # Alternatively see the implementation of LSTMCell:
         # https://github.com/pytorch/pytorch/blob/4bead64/aten/src/ATen/native/RNN.cpp#L1458.
-        if bias is None:
-            lstm_params = (ff_weight.raw_tensor, rec_weight.raw_tensor)
-            has_biases = False
-        else:
-            # Note that the mathematical definition of the model does not require two bias terms.
-            # PyTorch just follows what CuDNN does here.
-            # I don't really understand why CuDNN have two bias terms:
-            # https://stackoverflow.com/questions/76051800/why-does-the-cudnn-lstm-requires-two-biases-b-ih-and-b-hh
-            # It looks like an oversight by the CuDNN devs.
-            # I'm not sure if the two bias terms get the same gradient or not.
-            # If they do not, that would be mathematical incorrect, but maybe that's how CuDNN works.
-            # To really get both gradients, we don't just set one bias to zero, but we use 0.5 * bias for both.
-            bias_raw = bias.raw_tensor * 0.5
-            lstm_params = (
-                ff_weight.raw_tensor,
-                rec_weight.raw_tensor,
-                bias_raw,
-                bias_raw,
-            )
-            has_biases = True
+        lstm_params = _lstm_params(ff_weight=ff_weight, rec_weight=rec_weight, bias=bias)
+        has_biases = bias is not None
 
         batch_dims = [d for d in source.dims if d != spatial_dim and d != in_dim]
         source = source.copy_transpose([spatial_dim] + batch_dims + [in_dim])
@@ -2953,6 +2935,49 @@ class TorchBackend(Backend[torch.Tensor]):
 
         return out, (new_state_h, new_state_c)
 
+    @staticmethod
+    def lstm_unmasked(
+        source: Tensor,
+        *,
+        state_h: Tensor,
+        state_c: Tensor,
+        ff_weight: Tensor,
+        rec_weight: Tensor,
+        bias: Optional[Tensor],
+        spatial_dim: Dim,
+        in_dim: Dim,
+        out_dim: Dim,
+    ) -> Tensor:
+        """LSTM over the full padded spatial dim, see :func:`Backend.lstm_unmasked`"""
+        batch_dims = source.remaining_dims((spatial_dim, in_dim))
+        source_raw = source.copy_transpose([spatial_dim] + batch_dims + [in_dim]).raw_tensor
+        num_frames, batch_shape = source_raw.shape[0], source_raw.shape[1:-1]
+        source_raw = source_raw.reshape(num_frames, -1, source_raw.shape[-1])  # (T, N, F)
+        state_h_raw, state_c_raw = (
+            s.copy_transpose(batch_dims + [out_dim]).raw_tensor.reshape(1, source_raw.shape[1], -1)
+            for s in (state_h, state_c)
+        )  # (1, N, H)
+
+        out_raw, _, _ = torch.lstm(
+            source_raw,
+            (state_h_raw, state_c_raw),
+            _lstm_params(ff_weight=ff_weight, rec_weight=rec_weight, bias=bias),
+            has_biases=bias is not None,
+            num_layers=1,
+            dropout=0.0,
+            train=rf.get_run_ctx().is_train_flag_enabled(func=rf.LSTM.__call__),
+            bidirectional=False,
+            batch_first=False,
+        )
+        out_raw = out_raw.reshape(num_frames, *batch_shape, out_raw.shape[-1])
+        return Tensor(
+            "lstm",
+            dims=[spatial_dim] + batch_dims + [out_dim],
+            dtype=TorchBackend.get_dtype_name_raw(out_raw),  # maybe due to AMP
+            raw_tensor=out_raw,
+            feature_dim=out_dim,
+        )
+
     TensorArrayType = List[Tensor]
 
     @staticmethod
@@ -2992,6 +3017,24 @@ def _is_unit_conv_arg(value: Optional[Union[int, Sequence[int]]]) -> bool:
     if value is None or value == 1:
         return True
     return isinstance(value, (list, tuple)) and all(v == 1 for v in value)
+
+
+def _lstm_params(*, ff_weight: Tensor, rec_weight: Tensor, bias: Optional[Tensor]) -> Tuple[torch.Tensor, ...]:
+    """
+    :return: lstm_params for torch.lstm: (w_ih, w_hh) or (w_ih, w_hh, b_ih, b_hh)
+    """
+    if bias is None:
+        return ff_weight.raw_tensor, rec_weight.raw_tensor
+    # Note that the mathematical definition of the model does not require two bias terms.
+    # PyTorch just follows what CuDNN does here.
+    # I don't really understand why CuDNN have two bias terms:
+    # https://stackoverflow.com/questions/76051800/why-does-the-cudnn-lstm-requires-two-biases-b-ih-and-b-hh
+    # It looks like an oversight by the CuDNN devs.
+    # I'm not sure if the two bias terms get the same gradient or not.
+    # If they do not, that would be mathematical incorrect, but maybe that's how CuDNN works.
+    # To really get both gradients, we don't just set one bias to zero, but we use 0.5 * bias for both.
+    bias_raw = bias.raw_tensor * 0.5
+    return ff_weight.raw_tensor, rec_weight.raw_tensor, bias_raw, bias_raw
 
 
 # noinspection PyShadowingBuiltins
