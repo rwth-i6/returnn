@@ -958,8 +958,8 @@ def _graph_capture_looped_step(*, feat: int, graph_opts: Dict[str, Any]):
     model = _Model()
     pt_model = rf_module_to_pt_module(model).to("cuda")
 
-    def _run_step(extern_data: TensorDict, *, step: Tensor):
-        rf.init_train_step_run_ctx(train_flag=True, step=step)
+    def _run_step(extern_data: TensorDict, *, step: Tensor, epoch: Tensor, epoch_continuous: Tensor):
+        rf.init_train_step_run_ctx(train_flag=True, step=step, epoch=epoch, epoch_continuous=epoch_continuous)
         with rf.set_default_device_ctx("cuda"):
             out = model(extern_data["data"])
             rf.reduce_sum(out * out, axis=out.dims).mark_as_loss("loss")
@@ -1028,7 +1028,7 @@ def test_graph_capture_step_variants():
             batch = {"data": data, "data:seq_len": seq_lens}
             res = []
             for _ in range(2):
-                ctx = step.run_train_step(batch, global_train_step=i)
+                ctx = step.run_train_step(batch, global_train_step=i, epoch=1, epoch_continuous=None)
                 res.append([ctx.losses["loss"].get_summed_loss().raw_tensor.clone()] + [p.grad.clone() for p in params])
             assert all(torch.equal(a, b) for a, b in zip(*res)), f"step {i}: replays differ"
             assert [p.grad.data_ptr() for p in params] == grad_ptrs
@@ -1106,7 +1106,7 @@ def test_graph_capture_step_variants_inductor_disk_cache():
                             p.copy_(p_init)
                     res.append([])
                     for i in range(len(values)):
-                        ctx = step.run_train_step(batch, global_train_step=i)
+                        ctx = step.run_train_step(batch, global_train_step=i, epoch=1, epoch_continuous=None)
                         res[-1].append(ctx.losses["loss"].get_summed_loss().raw_tensor.clone())
                         res[-1] += [p.grad.clone() for p in params]
                 finally:
@@ -1140,7 +1140,7 @@ def test_graph_capture_step_variants_shared_pool():
             graph_opts={"batch_size_bound": 16, "dim_capacity": {"data": 1024}, "debug_aot_eager": True, **opts},
         )
         try:
-            step.run_train_step(batch, global_train_step=0)
+            step.run_train_step(batch, global_train_step=0, epoch=1, epoch_continuous=None)
             pools[name] = graph_pools_reserved()
         finally:
             step.release()

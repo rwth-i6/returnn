@@ -33,7 +33,11 @@ def reset_run_ctx():
 
 
 def init_train_step_run_ctx(
-    *, train_flag: Union[bool, Tensor] = True, step: Union[int, Tensor] = 0, epoch: Union[int, Tensor] = 1
+    *,
+    train_flag: Union[bool, Tensor] = True,
+    step: Union[int, Tensor] = 0,
+    epoch: Union[int, Tensor] = 1,
+    epoch_continuous: Optional[Union[float, Tensor]] = None,
 ):
     """
     Call this before the train_step function is called,
@@ -46,9 +50,13 @@ def init_train_step_run_ctx(
         If False, we would call the same train_step function, but we intend to do evaluation with the same loss.
     :param step: you might want to schedule dropout or other things depending on the step
     :param epoch: you might want to schedule dropout or other things depending on the epoch
+    :param epoch_continuous: like ``epoch``, but with the progress inside the epoch,
+        see :attr:`RunCtx.epoch_continuous`
     """
     global _run_ctx
-    _run_ctx = RunCtx(stage="train_step", train_flag=train_flag, step=step, epoch=epoch)
+    _run_ctx = RunCtx(
+        stage="train_step", train_flag=train_flag, step=step, epoch=epoch, epoch_continuous=epoch_continuous
+    )
 
 
 def init_forward_step_run_ctx(
@@ -93,6 +101,7 @@ class RunCtx:
         train_flag: Union[bool, Tensor] = False,
         step: Union[int, Tensor] = 0,
         epoch: Union[int, Tensor] = 1,
+        epoch_continuous: Optional[Union[float, Tensor]] = None,
         expected_outputs: Optional[TensorDict] = None,
     ):
         """
@@ -105,6 +114,7 @@ class RunCtx:
         self._train_flags_stack: List[Dict[Optional[FunctionType], Union[Tensor, bool]]] = [{None: train_flag}]
         self._step = step
         self._epoch = epoch
+        self._epoch_continuous = epoch_continuous
         self.losses = {}  # type: Dict[str, Loss]
         self.outputs = TensorDict()
         self.expected_outputs = expected_outputs
@@ -213,6 +223,26 @@ class RunCtx:
         :return: epoch as tensor
         """
         return rf.convert_to_tensor(self.epoch)
+
+    @property
+    def epoch_continuous(self) -> Optional[Union[float, Tensor]]:
+        """
+        :return: how much of the training is done, counted in epochs.
+            In the first step of the first epoch, this starts at 0.0,
+            and when the first epoch is finished, this reaches 1.0.
+            The second epoch (epoch=2) starts at 1.0, and so on.
+            None if not known, e.g. when the dataset does not provide its progress inside the epoch.
+            In a graph-based backend, this can be dynamic, and is then NaN when not known.
+        """
+        return self._epoch_continuous
+
+    def get_epoch_continuous_tensor(self) -> Tensor:
+        """
+        :return: continuous epoch as tensor, see :attr:`epoch_continuous`
+        """
+        if self.epoch_continuous is None:
+            raise ValueError(f"{self}: epoch_continuous is not known")
+        return rf.convert_to_tensor(self.epoch_continuous)
 
     def mark_as_loss(
         self,

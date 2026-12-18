@@ -3253,6 +3253,11 @@ def _build_cuda_graph_train_config_and_dataset(
         # a per-sequence measure of exactly one, its reported mean must not depend on the batch bound
         seq_one = rf.reduce_sum(loss, axis=time_dim) * 0.0 + 1.0
         seq_one.mark_as_loss("seq_one", as_error=True)
+        # the epoch as the model reads it from the run ctx, reported per epoch
+        epoch = rf.copy_to_device(rf.get_run_ctx().get_epoch_tensor(), data.device)
+        rf.cast(epoch, "float32").mark_as_loss("epoch", as_error=True)
+        epoch_continuous = rf.copy_to_device(rf.get_run_ctx().get_epoch_continuous_tensor(), data.device)
+        epoch_continuous.mark_as_loss("epoch_continuous", as_error=True)
 
     def _dyn_lr(*, global_train_step: int, learning_rate: float, **_kwargs) -> float:
         # per-step LR schedule: under capture_optimizer this exercises the device-tensor LR input
@@ -3336,9 +3341,19 @@ def _run_cuda_graph_train(
         # and the mean of the per-sequence one must still be reported as one
         seq_one = engine.learning_rate_control.epoch_data[1].error["train_loss_seq_one"]
         assert abs(seq_one - 1.0) < 1e-6, seq_one
+        # the model reads the epoch of the step, also from a graph captured in an earlier epoch
+        for epoch in (1, 2):
+            seen_epoch = engine.learning_rate_control.epoch_data[epoch].error["train_loss_epoch"]
+            assert abs(seen_epoch - epoch) < 1e-6, (epoch, seen_epoch)
+            # the continuous epoch moves inside the epoch, its mean over the steps lies inside as well
+            seen_epoch_continuous = engine.learning_rate_control.epoch_data[epoch].error["train_loss_epoch_continuous"]
+            assert epoch - 1 < seen_epoch_continuous < epoch, (epoch, seen_epoch_continuous)
         if cuda_graph:
             assert engine._graph_capture is not None
             assert engine._graph_capture._graph is not None, "graph never captured"
+            # the last step ends the last epoch
+            last_epoch_continuous = engine._graph_capture._ctx.losses["epoch_continuous"].get_summed_loss().raw_tensor
+            assert abs(float(last_epoch_continuous) - 2.0) < 1e-6, last_epoch_continuous
             assert engine._graph_capture.captures_optimizer == (not optimizer_step)
             # the cached reduction of the error measure must be a graph output, refreshed by every replay,
             # not an eager reduction from the first readout, which every later replay would repeat
