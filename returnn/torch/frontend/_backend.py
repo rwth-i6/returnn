@@ -85,11 +85,9 @@ class TorchBackend(Backend[torch.Tensor]):
         """
         if "cpu" in state:
             torch.random.set_rng_state(torch.from_numpy(numpy.frombuffer(state["cpu"], dtype="uint8")))
-        if "cuda" in state:
-            torch.cuda.set_rng_state_all(torch.from_numpy(numpy.frombuffer(state["cuda"], dtype="uint8")))
         for k, v in state.items():
             if k.startswith("cuda"):
-                i = int(k[4:])
+                i = int(k[4:] or 0)  # "cuda" without index: a single device
                 torch.cuda.set_rng_state(torch.from_numpy(numpy.frombuffer(v, dtype="uint8")), i)
 
     @staticmethod

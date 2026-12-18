@@ -1026,6 +1026,18 @@ def test_convert_parameter_to_buffer():
     assert type(mod_pt.weight) is torch.Tensor
 
 
+def test_random_state():
+    devices = ["cpu"] + [f"cuda:{i}" for i in range(torch.cuda.device_count())]
+    rf.set_random_seed(42)
+    state = rf.get_random_state()
+    first = [torch.rand(5, device=device) for device in devices]
+    second = [torch.rand(5, device=device) for device in devices]
+    rf.set_random_state(state)
+    for device, first_, second_ in zip(devices, first, second):
+        again = torch.rand(5, device=device)
+        assert (again == first_).all() and not (again == second_).all(), device
+
+
 if __name__ == "__main__":
     better_exchook.install()
     if len(sys.argv) <= 1:
