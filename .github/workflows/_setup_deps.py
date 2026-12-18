@@ -61,7 +61,8 @@ def main():
         pip_install("--upgrade", "pip", "setuptools", "wheel")
         pip_install("--upgrade", "pytest")
         pip_install("--upgrade", "psutil")  # for some tests
-        _run("sudo", "apt-get", "update")  # the package index of the runner image can be outdated
+        # The runner image index can be outdated. No check: it also fails when only an unrelated repo fails.
+        _run("sudo", "apt-get", "update", check=False)
         _run("sudo", "apt-get", "install", "-y", "libsndfile1")  # soundfile, librosa, ESPnet
         pip_install("--upgrade", "dm-tree", "h5py")
         if args.espnet and not args.espnet_no_deps:
@@ -246,10 +247,10 @@ def main():
     print("All done.")
 
 
-def _run(*args):
+def _run(*args: str, check: bool = True):
     print("$", " ".join(args))
     sys.stdout.flush()
-    subprocess.run(args, check=True)
+    subprocess.run(args, check=check)
 
 
 def _uninstall_user_packages_not_required(pip_installs: List[Tuple[str, ...]], *, before_install: bool):
