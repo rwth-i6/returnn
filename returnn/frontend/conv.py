@@ -523,6 +523,12 @@ def pool(
         With behavior version >=23, this is enabled by default,
         or configured with global config option ``rf_use_mask``.
         (Also see :func:`use_mask_default`).
+        For avg-pooling, with behavior version >=40
+        (or global config option ``rf_avg_pool_exclude_padding``),
+        the padded frames (and any padding added via ``padding``)
+        are also not counted in the divisor, i.e. the result is the mean over the valid frames of the window,
+        independent of the other seqs in the batch.
+        See :func:`_should_use_avg_pool_exclude_padding`.
     :return: out, out_spatial_dims
     """
     if isinstance(in_spatial_dims, Dim):
@@ -554,7 +560,22 @@ def pool(
     else:
         use_mask = False
 
+    # For avg-pooling: 1 for the valid frames, 0 for the padding, same dims and storage layout as source.
+    avg_valid_frames: Optional[Tensor] = None
+    if mode == "avg" and (use_mask or padding != "valid") and _should_use_avg_pool_exclude_padding():
+        avg_valid_frames = rf.ones_like(source)
+        if use_mask:
+            avg_valid_frames = avg_valid_frames.copy_masked(0, dims=in_spatial_dims)
+
     if padding == "same" and _any_is_non_default(strides, default=1) and _should_use_consistent_same_padding():
+        if avg_valid_frames is not None:
+            avg_valid_frames, _, _ = _consistent_same_padding(
+                avg_valid_frames,
+                in_spatial_dims=in_spatial_dims,
+                filter_size=pool_size,
+                dilation_rate=dilation_rate,
+                pad_value=0,
+            )
         source, in_spatial_dims, padding = _consistent_same_padding(
             source,
             in_spatial_dims=in_spatial_dims,
@@ -563,9 +584,7 @@ def pool(
             pad_value={"max": float("-inf"), "avg": 0}[mode],
         )
 
-    # noinspection PyProtectedMember
-    out, out_spatial_dims = source._raw_backend.pool(
-        source=source,
+    pool_kwargs = dict(
         mode=mode,
         pool_size=pool_size,
         padding=padding,
@@ -574,6 +593,13 @@ def pool(
         in_spatial_dims=in_spatial_dims,
         out_spatial_dims=out_spatial_dims,
     )
+    # noinspection PyProtectedMember
+    out, out_spatial_dims = source._raw_backend.pool(source=source, **pool_kwargs)
+    if avg_valid_frames is not None:
+        # Same call as for source, so the backend uses the same divisor per window, which cancels out.
+        # noinspection PyProtectedMember
+        valid_frac, _ = avg_valid_frames._raw_backend.pool(source=avg_valid_frames, **pool_kwargs)
+        out = out / rf.where(valid_frac > 0, valid_frac, 1.0)
     if use_mask and mode == "max":
         # We masked with -inf for max-pooling to get correct pooling at the boundaries.
         # However, the resulting tensor might have -inf in it, and it is better to mask it out.
@@ -1046,6 +1072,35 @@ def _should_use_consistent_same_padding() -> bool:
     from returnn.util.basic import BehaviorVersion
 
     return BehaviorVersion.get() >= 24
+
+
+def _should_use_avg_pool_exclude_padding() -> bool:
+    """
+    :return: whether avg-pooling (:func:`pool` with ``mode="avg"``) should exclude all padding from the divisor,
+        i.e. the padded frames of shorter seqs in the batch,
+        and the zero padding which :func:`_consistent_same_padding` adds explicitly.
+
+    Check the global RETURNN config for the ``rf_avg_pool_exclude_padding`` option.
+    If that is not specified, with behavior version >=40, we exclude the padding,
+    with behavior version <=39, the padded frames are counted
+    (so the result for a seq depended on the length of the other seqs in the batch).
+    """
+    from returnn.config import get_global_config
+
+    config = get_global_config(raise_exception=False)
+    config_value = None
+    if config:
+        if "rf_avg_pool_exclude_padding" in config.typed_dict:
+            config_value = config.typed_dict["rf_avg_pool_exclude_padding"]
+            assert config_value is None or isinstance(config_value, bool)
+        elif "rf_avg_pool_exclude_padding" in config.dict:
+            config_value = config.bool("rf_avg_pool_exclude_padding", None)
+    if config_value is not None:
+        return config_value
+
+    from returnn.util.basic import BehaviorVersion
+
+    return BehaviorVersion.get() >= 40
 
 
 def _consistent_same_padding(
