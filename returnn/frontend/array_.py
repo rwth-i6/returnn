@@ -1385,6 +1385,14 @@ def slice(
                 out_dim = out_dim.ceildiv_right(step_dim)
             else:
                 raise TypeError(f"invalid type {type(step)} for step {step}")
+    if isinstance(start, int) and start < 0:
+        # Negative start counts from the end of each seq, like x[start:] in Python.
+        # The backends take the start as offset into the raw (padded) tensor, so make it absolute here.
+        if axis.dyn_size_ext is None or axis.dyn_size_ext.dims == ():
+            start = max(axis.get_dim_value() + start, 0)
+        else:
+            # per-seq lengths: per-seq start, handled via gather below
+            start = rf.maximum(axis.get_size_tensor(device=source.device) + start, 0)
     if isinstance(start, Tensor) and start.batch_ndim > 0:
         # Use advanced indexing via gather.
         indices = rf.combine_bc(
