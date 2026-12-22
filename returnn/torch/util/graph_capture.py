@@ -19,7 +19,7 @@ Config, e.g.::
         "dim_capacity": {"data": 3000, "classes": 300},  # bound of the dynamic (time) dim per data key
         "packed_total_bound": {"data": 500_000},  # optional: tighter bound of the packed (gapped) total per key
         "partitioned": True,  # optional: fw/bwd-partitioned compile (min-cut remat) instead of one whole-step graph
-        "activation_memory_budget": 0.9,  # optional, with "partitioned": save-vs-recompute knob (1.0 = save all)
+        "activation_memory_budget": 0.9,  # optional, with "partitioned": save-vs-recompute knob in (0, 1]
         "warmup_steps": 0,              # eager steps before capture (default 0: lazy state created directly)
         "capture_optimizer": True,      # grad clip + optimizer step in-graph (needs capturable optimizer)
         "compile": True,                # Inductor-codegen the whole step first, then capture that
@@ -503,6 +503,74 @@ def inductor_disk_cache_ctx():
         compiler_config.cache_key_tag = orig_tag
 
 
+def _remove_record_function_nodes(joint_module):
+    """
+    Remove traced ``record_function`` enter/exit nodes, as Dynamo treats them as no-ops.
+    A graph replay does not run them anyway,
+    and the activation_memory_budget solver cannot size their ScriptObject handles.
+    """
+    import torch
+
+    profiler = torch.ops.profiler
+    enter_ops = {profiler._record_function_enter.default, profiler._record_function_enter_new.default}
+    exit_ops = {profiler._record_function_exit.default, profiler._record_function_exit._RecordFunction}
+    graph = joint_module.graph
+    for node in list(graph.nodes):
+        if node.op == "call_function" and node.target in exit_ops:
+            graph.erase_node(node)
+    for node in list(graph.nodes):
+        if node.op == "call_function" and node.target in enter_ops:
+            assert not node.users, f"record_function handle {node} still used by {list(node.users)}"
+            graph.erase_node(node)
+    graph.lint()
+    joint_module.recompile()
+
+
+def _force_save_unsafe_recompute(joint_module):
+    """
+    Mark nodes MUST_SAVE whose recompute in the backward is not consistent with the forward.
+    The activation_memory_budget knapsack and aggressive_recomputation recompute ops the default heuristics ban.
+
+    - RNG ops (tagged nondeterministic_seeded): the random-op ban only covers native_dropout/rand_like/randn_like,
+      but the decomposed dropout is aten.rand etc.; a recompute draws a fresh mask.
+    - q/k/v of fused attention: the backward uses the saved forward lse,
+      a recompute with other fusions is not bitwise equal,
+      and with large attention logits exp(qk - lse) overflows (NaN grads).
+      The attention op itself is saved too: no fresh dropout RNG, no flash fwd rerun in the backward.
+
+    Tuple-returning ops are marked together with their getitems.
+    activation_memory_budget 0 bypasses all MUST_SAVE marks.
+    """
+    import operator
+
+    import torch
+    from torch.utils.checkpoint import CheckpointPolicy
+
+    aten = torch.ops.aten
+    lse_attention_ops = {
+        aten._flash_attention_forward.default,
+        aten._efficient_attention_forward.default,
+        aten._scaled_dot_product_flash_attention.default,
+        aten._scaled_dot_product_efficient_attention.default,
+        aten._scaled_dot_product_cudnn_attention.default,
+        aten._scaled_dot_product_flash_attention_for_cpu.default,
+    }
+    for node in joint_module.graph.nodes:
+        if node.op != "call_function" or not isinstance(node.target, torch._ops.OpOverload):
+            continue
+        if node.target in lse_attention_ops:
+            for qkv in node.args[:3]:
+                qkv.meta["recompute"] = CheckpointPolicy.MUST_SAVE
+        elif torch.Tag.nondeterministic_seeded not in node.target.tags:
+            continue
+        node.meta["recompute"] = CheckpointPolicy.MUST_SAVE
+        if not isinstance(node.meta.get("val"), torch.Tensor):
+            # min-cut bans only the tuple node, not its getitems
+            for user in node.users:
+                if user.target is operator.getitem:
+                    user.meta["recompute"] = CheckpointPolicy.MUST_SAVE
+
+
 class GraphCapturedTrainStep:
     """
     Orchestrates eager warmup steps, the one-time capture, and per-step replay.
@@ -579,6 +647,10 @@ class GraphCapturedTrainStep:
         self._partitioned_buf_keys: Optional[Tuple[List[str], List[str]]] = None
         if self._partitioned:
             assert self._compile, 'torch_cuda_graph: "partitioned" requires "compile"'
+        if self._activation_memory_budget is not None:
+            assert 0 < self._activation_memory_budget <= 1, (
+                f'torch_cuda_graph: "activation_memory_budget" must be in (0, 1], got {self._activation_memory_budget}'
+            )
         # debug: Inductor generates a nan-assert after every kernel,
         # pinpointing the first kernel producing nan/inf inside the compiled program
         self._inductor_nan_asserts = bool(opts.get("inductor_nan_asserts", False))
@@ -1248,7 +1320,9 @@ class GraphCapturedTrainStep:
                 # noinspection PyProtectedMember
                 from torch._inductor.fx_passes.joint_graph import joint_graph_passes
 
+                _remove_record_function_nodes(gm)
                 joint_graph_passes(gm)
+                _force_save_unsafe_recompute(gm)
                 fw_module, bw_module = min_cut_rematerialization_partition(gm, joint_inputs, **kwargs)
                 return fw_module, bw_module
 
