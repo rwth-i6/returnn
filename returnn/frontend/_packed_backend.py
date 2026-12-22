@@ -4352,6 +4352,11 @@ class PackedBackend(Backend[PackedRawTensor]):
             )
             targets_raw = targets.raw_tensor
             target_inner = targets_raw.inner
+            if targets.sparse_dim is not None and target_inner.sparse_dim != targets.sparse_dim:
+                # the wrapper carries the sparse dim, the inner buffer not necessarily
+                target_inner = target_inner.copy()
+                target_inner.feature_dim = None
+                target_inner.sparse_dim = targets.sparse_dim
             if targets_raw.packed_dim != logits_raw.packed_dim:
                 target_inner, _ = rf.replace_dim(
                     target_inner, in_dim=targets_raw.packed_dim, out_dim=logits_raw.packed_dim
@@ -5558,6 +5563,9 @@ def flat_content(source: Tensor, *, out_dim: Optional[Dim] = None) -> Tuple[Tens
     # independent of any masked reduction later
     mask = rf.sequence_mask([out_dim], device=out.device)
     out = rf.where(mask, out, 0)
+    if source.sparse_dim is not None:
+        # the inner buffer may lack the virtual tensor's sparse dim
+        out.sparse_dim = source.sparse_dim
     return out, out_dim
 
 
@@ -5859,6 +5867,9 @@ def regap(
     out = helper.rewrap(inner_new, name="regap")
     if source.feature_dim is not None and out.feature_dim is None:
         out.feature_dim = source.feature_dim
+    if source.sparse_dim is not None:
+        # the virtual tensor's sparse dim, not the inner buffer's
+        out.sparse_dim = source.sparse_dim
     return out
 
 
