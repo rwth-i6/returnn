@@ -116,6 +116,35 @@ def test_generate_batches_recurrent():
         batch_gen.advance(1)
 
 
+def test_generate_batches_max_total_num_seqs():
+    for recurrent_net in [False, True]:
+        for max_total_num_seqs in [1, 3, 5]:
+            dataset = DummyDataset(input_dim=2, output_dim=3, num_seqs=10, seq_len=4)
+            dataset.init_seq_order(1)
+            batch_gen = dataset.generate_batches(
+                recurrent_net=recurrent_net, max_seqs=2, batch_size=8, max_total_num_seqs=max_total_num_seqs
+            )
+            seq_idxs = set()
+            while batch_gen.has_more():
+                (batch,) = batch_gen.peek_next_n(1)
+                seq_idxs.update(seq.seq_idx for seq in batch.seqs)
+                batch_gen.advance(1)
+            assert sorted(seq_idxs) == list(range(max_total_num_seqs)), (recurrent_net, max_total_num_seqs)
+
+    # With chunking, all chunks of the last allowed seq are kept.
+    dataset = DummyDataset(input_dim=2, output_dim=3, num_seqs=4, seq_len=11)
+    dataset.chunk_step = 5
+    dataset.chunk_size = 10
+    dataset.init_seq_order(1)
+    batch_gen = dataset.generate_batches(recurrent_net=True, max_seqs=1, batch_size=20, max_total_num_seqs=2)
+    chunks = []
+    while batch_gen.has_more():
+        (batch,) = batch_gen.peek_next_n(1)
+        chunks.extend((seq.seq_idx, seq.seq_start_frame["data"]) for seq in batch.seqs)
+        batch_gen.advance(1)
+    assert chunks == [(0, 0), (0, 5), (0, 10), (1, 0), (1, 5), (1, 10)]
+
+
 def test_iterate_seqs_no_chunking_1():
     dataset = DummyDataset(input_dim=2, output_dim=3, num_seqs=2, seq_len=11)
     dataset.chunk_step = 0
