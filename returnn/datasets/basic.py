@@ -1373,7 +1373,7 @@ class Dataset:
         for seq_idx, t_start, t_end in self.iterate_seqs(recurrent_net=recurrent_net, used_data_keys=used_data_keys):
             if not self.sample(seq_idx):
                 continue
-            if total_num_seqs > max_total_num_seqs:
+            if seq_idx != last_seq_idx and total_num_seqs >= max_total_num_seqs:
                 break
             t_start -= self.ctx_left
             t_end += self.ctx_right
