@@ -125,17 +125,21 @@ def label_smoothed_log_prob_gradient(
         # See formula in code comments in label_smoothing above.
         floor_prob = smoothing / (dim - 1)
         factor = 1.0 - dim * floor_prob
-    else:  # have exclude_labels
-        # Sum of prob over included labels does not change with this factor.
-        # For prob[i] == 1, we still have (1 - smoothing) for the smoothed prob.
-        floor_prob = smoothing / (dim - len(exclude_labels) - 1)
-        factor = 1.0 - (dim - len(exclude_labels)) * floor_prob
-        indices = rf.range_over_dim(axis)
-        mask = True
-        for label in exclude_labels:
-            mask = mask & (indices != label)
-        factor = rf.where(mask, factor, 1.0)
-        floor_prob = rf.where(mask, floor_prob, 0.0)
-    # The gradient is expected to be the negative target prob, thus negative floor_prob.
-    # The gradient is expected to be 0. for masked frames, thus the clipping logic.
-    return rf.scaled_gradient_ext(log_prob, scale=factor, shift=-floor_prob, scale_shift_by_sum_over_axis=axis)
+        # The gradient is expected to be the negative target prob, thus negative floor_prob.
+        # The gradient is expected to be 0. for masked frames, thus the clipping logic.
+        return rf.scaled_gradient_ext(log_prob, scale=factor, shift=-floor_prob, scale_shift_by_sum_over_axis=axis)
+    # Have exclude_labels.
+    # The prob of the excluded labels stays as is, and only the prob mass of the included labels
+    # is smoothed over the included labels, so the sum over the included labels does not change.
+    # For prob[i] == 1 (i included), we still have (1 - smoothing) for the smoothed prob.
+    # The shift thus must be scaled by the sum over the included labels only (not over all labels):
+    # the smoothed branch gets the gradient of the included labels only, the excluded labels bypass it.
+    floor_prob = smoothing / (dim - len(exclude_labels) - 1)
+    factor = 1.0 - (dim - len(exclude_labels)) * floor_prob
+    indices = rf.range_over_dim(axis)
+    mask = True
+    for label in exclude_labels:
+        mask = mask & (indices != label)
+    floor_prob = rf.where(mask, floor_prob, 0.0)
+    smoothed = rf.scaled_gradient_ext(log_prob, scale=factor, shift=-floor_prob, scale_shift_by_sum_over_axis=axis)
+    return rf.where(mask, smoothed, log_prob)

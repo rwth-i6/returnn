@@ -363,6 +363,29 @@ def test_cross_entropy_dense_target():
     assert cross_entropy_list[1] == pytest.approx(-0.3 * math.log(5 / 7) - 0.7 * math.log(1 / 7))
 
 
+def test_label_smoothed_log_prob_gradient_exclude_labels():
+    # Smoothed target (negative gradient w.r.t. log_prob) must stay normalized,
+    # also when some of the target prob mass is on an excluded label (e.g. blank).
+    batch_dim = Dim(dimension=3)
+    classes_dim = Dim(dimension=5)
+    blank_idx = 4
+    target_raw = torch.tensor([[0.0, 0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0, 0.0], [0.5, 0.0, 0.0, 0.0, 0.5]])
+
+    log_prob_raw = torch.zeros(3, 5).log_softmax(-1).requires_grad_()
+    log_prob = Tensor("log_prob", dims=[batch_dim, classes_dim], dtype="float32", raw_tensor=log_prob_raw)
+    log_prob.feature_dim = classes_dim
+    out = rf.label_smoothed_log_prob_gradient(log_prob, 0.1, exclude_labels=[blank_idx])
+    loss = -(out.raw_tensor * target_raw).sum()
+    (grad,) = torch.autograd.grad(loss, log_prob_raw)
+    smoothed_target = (-grad).tolist()
+
+    floor = 0.1 / 3
+    numpy.testing.assert_allclose(smoothed_target[0], [0.0, 0.0, 0.0, 0.0, 1.0], atol=1e-6)
+    numpy.testing.assert_allclose(smoothed_target[1], [0.9, floor, floor, floor, 0.0], atol=1e-6)
+    numpy.testing.assert_allclose(smoothed_target[2], [0.45, floor / 2, floor / 2, floor / 2, 0.5], atol=1e-6)
+    numpy.testing.assert_allclose((-grad).sum(-1).tolist(), [1.0, 1.0, 1.0], atol=1e-6)
+
+
 def test_pack_padded_wrong_grad():
     # https://github.com/pytorch/pytorch/issues/99638
 
