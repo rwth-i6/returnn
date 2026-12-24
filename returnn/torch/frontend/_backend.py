@@ -2887,6 +2887,7 @@ class TorchBackend(Backend[torch.Tensor]):
         state_c_raw = torch.reshape(state_c_raw, [1, batch_dim, out_dim.get_dim_value()])
 
         sizes = spatial_dim.get_size_tensor()
+        all_same_size = not sizes.dims
         sizes = sizes.copy_compatible_to(
             Tensor("batch_dims", batch_dims, dtype=sizes.dtype), unbroadcast=True, check_sparse=False
         )
@@ -2895,9 +2896,11 @@ class TorchBackend(Backend[torch.Tensor]):
         # See the code of torch.nn.LSTM for sorting the batch dims.
         # We need pack_padded_sequence because otherwise the LSTM would ignore the padding,
         # and we would get incorrect final states.
-        source_packed = torch.nn.utils.rnn.pack_padded_sequence(source_raw, sizes_raw, enforce_sorted=False)
-        state_h_raw = state_h_raw.index_select(dim=1, index=source_packed.sorted_indices)
-        state_c_raw = state_c_raw.index_select(dim=1, index=source_packed.sorted_indices)
+        # Seqs of the same size are not sorted, sorted_indices and unsorted_indices are None then.
+        source_packed = torch.nn.utils.rnn.pack_padded_sequence(source_raw, sizes_raw, enforce_sorted=all_same_size)
+        if source_packed.sorted_indices is not None:
+            state_h_raw = state_h_raw.index_select(dim=1, index=source_packed.sorted_indices)
+            state_c_raw = state_c_raw.index_select(dim=1, index=source_packed.sorted_indices)
 
         out_raw, new_state_h_raw, new_state_c_raw = torch.lstm(
             source_packed.data,
@@ -2912,8 +2915,9 @@ class TorchBackend(Backend[torch.Tensor]):
         )
 
         # Unsort the batch dims.
-        new_state_h_raw = new_state_h_raw.index_select(dim=1, index=source_packed.unsorted_indices)
-        new_state_c_raw = new_state_c_raw.index_select(dim=1, index=source_packed.unsorted_indices)
+        if source_packed.unsorted_indices is not None:
+            new_state_h_raw = new_state_h_raw.index_select(dim=1, index=source_packed.unsorted_indices)
+            new_state_c_raw = new_state_c_raw.index_select(dim=1, index=source_packed.unsorted_indices)
         # Unpack the sequence.
         output_packed = torch.nn.utils.rnn.PackedSequence(
             out_raw,
