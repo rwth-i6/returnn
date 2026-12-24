@@ -74,6 +74,39 @@ def test_lstm_single_step():
     run_model(extern_data, lambda *, epoch, step: _Net(), _forward_step)
 
 
+def test_lstm_under_cuda_graph_capture():
+    """single step, and all seqs with the same length"""
+    import torch
+    import unittest
+
+    if not torch.cuda.is_available():
+        raise unittest.SkipTest("cuda only: real graph capture")
+    rf.select_backend_torch()
+    rf.set_random_seed(42)
+    rf.init_forward_step_run_ctx(epoch=1, step=0)
+    batch, time_dim = Dim(3, name="batch"), Dim(5, name="time")
+    in_dim, out_dim = Dim(7, name="in"), Dim(13, name="out")
+
+    with rf.set_default_device_ctx("cuda"), torch.no_grad():
+        lstm = rf.LSTM(in_dim, out_dim)
+        state = rf.LstmState(h=rf.random_normal([batch, out_dim]), c=rf.random_normal([batch, out_dim]))
+        for spatial_dim, source_dims in [(single_step_dim, [batch, in_dim]), (time_dim, [batch, time_dim, in_dim])]:
+            source = rf.random_normal(source_dims)
+
+            def _lstm():
+                out, new_state = lstm(source, state=state, spatial_dim=spatial_dim)
+                return out.raw_tensor, new_state.h.raw_tensor, new_state.c.raw_tensor
+
+            ref = [x.clone() for x in _lstm()]
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = _lstm()
+            graph.replay()
+            torch.cuda.synchronize()
+            for x, x_ref in zip(captured, ref):
+                torch.testing.assert_close(x, x_ref)
+
+
 def test_zoneout_lstm():
     time_dim = Dim(Tensor("time", [batch_dim], dtype="int32"))
     in_dim, out_dim = Dim(7, name="in"), Dim(13, name="out")
