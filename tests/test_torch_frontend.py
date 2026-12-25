@@ -1050,10 +1050,10 @@ def test_causal_dot_attention_fused_by_behavior_version():
         return matmul(*args, **kwargs)
 
     # the fused kernel never materializes the energies, so a matmul means the generic path ran.
-    # Behavior version 41 turns it on, the flag overrides that in both directions.
+    # Behavior version 42 turns it on, the flag overrides that in both directions.
     behavior_version_orig_state = BehaviorVersion._get_state()
     try:
-        for version, flag, want_generic in ((40, None, True), (41, None, False), (41, False, True), (40, True, False)):
+        for version, flag, want_generic in ((41, None, True), (42, None, False), (42, False, True), (41, True, False)):
             BehaviorVersion._reset()
             BehaviorVersion.set(version)
             calls.clear()
@@ -1210,6 +1210,16 @@ def test_masked_dot_attention_fused_matches_generic():
             )
         for fused_raw, generic_raw in zip(*results):
             torch.testing.assert_close(fused_raw, generic_raw, atol=tolerance, rtol=tolerance)
+def test_random_state():
+    devices = ["cpu"] + [f"cuda:{i}" for i in range(torch.cuda.device_count())]
+    rf.set_random_seed(42)
+    state = rf.get_random_state()
+    first = [torch.rand(5, device=device) for device in devices]
+    second = [torch.rand(5, device=device) for device in devices]
+    rf.set_random_state(state)
+    for device, first_, second_ in zip(devices, first, second):
+        again = torch.rand(5, device=device)
+        assert (again == first_).all() and not (again == second_).all(), device
 
 
 if __name__ == "__main__":

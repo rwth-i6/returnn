@@ -338,7 +338,7 @@ def test_apply_rope():
     )
 
 
-def test_rope_causal_self_att():
+def _check_rope_causal_self_att_vs_hf(*, rope_base: float = 10_000.0):
     import torch
     from returnn.util.pprint import pprint
     from returnn.util.debug import PyTracer, check_py_traces_rf_to_pt_equal
@@ -362,6 +362,7 @@ def test_rope_causal_self_att():
         num_hidden_layers=2,
         num_attention_heads=2,
         max_position_embeddings=128,
+        rope_theta=rope_base,
     )
 
     model_hf = LlamaAttention(config, layer_idx=0)
@@ -377,6 +378,7 @@ def test_rope_causal_self_att():
         key_dim_total=model_dim,
         value_dim_total=model_dim,
         with_bias=False,
+        rope_base=rope_base,
     )
     import_params_hf_llama_att_to_rf_rotary_att(model_hf, model_rf)
 
@@ -512,6 +514,14 @@ def test_rope_causal_self_att():
     print("  all matched!")
 
 
+def test_rope_causal_self_att():
+    _check_rope_causal_self_att_vs_hf()
+
+
+def test_rope_causal_self_att_rope_base():
+    _check_rope_causal_self_att_vs_hf(rope_base=1_000_000.0)
+
+
 def test_causal_self_att_variants_single_step_vs_full_seq():
     from returnn.tensor import single_step_dim
 
@@ -565,10 +575,18 @@ def test_causal_self_att_variants_single_step_vs_full_seq():
     def _make_rope_causal_self_att(**_kwargs):
         return rf.RotaryPosCausalSelfAttention(**common_opts)
 
+    def _make_rope_causal_self_att_rope_base(**_kwargs):
+        return rf.RotaryPosCausalSelfAttention(**common_opts, rope_base=1_000_000.0)
+
     def _make_rel_pos_causal_self_att(**_kwargs):
         return rf.RelPosCausalSelfAttention(**common_opts)
 
-    models = [_make_causal_self_att, _make_rope_causal_self_att, _make_rel_pos_causal_self_att]
+    models = [
+        _make_causal_self_att,
+        _make_rope_causal_self_att,
+        _make_rope_causal_self_att_rope_base,
+        _make_rel_pos_causal_self_att,
+    ]
 
     for get_model in models:
         print("> Testing model:", get_model.__name__)
@@ -917,6 +935,45 @@ def test_causal_self_att_after_concat_state():
     out_concat_two = res["out_concat_two"].raw_tensor
     np.testing.assert_allclose(out_whole, out_single_steps, atol=1e-5, rtol=1e-5)
     np.testing.assert_allclose(out_whole, out_concat_two, atol=1e-5, rtol=1e-5)
+
+
+def test_causal_self_att_bounded_cache_overflow_fails():
+    # Bounded KV cache at its capacity: the last free slot is written,
+    # and a step beyond must fail instead of advancing the length over a lost entry.
+    import torch
+
+    rf.select_backend_torch()
+    batch = Dim(2, name="batch")
+    model_dim = Dim(8, name="model")
+    capacity = 2
+    with rf.set_default_device_ctx("cpu"):
+        rf.set_random_seed(42)
+        att = rf.CausalSelfAttention(
+            model_dim, proj_dim=model_dim, key_dim_total=model_dim, value_dim_total=model_dim, num_heads=2
+        )
+        x = Tensor("x", [batch, model_dim], dtype="float32", raw_tensor=torch.randn(2, 8))
+
+        def _state(length: int):
+            state = att.default_initial_state(batch_dims=[batch], capacity=capacity)
+            lens = Tensor("hist_len", [batch], dtype="int32", raw_tensor=torch.full((2,), length, dtype=torch.int32))
+            hist_dim = Dim(lens, name="self_att_hist", capacity=capacity)
+            state.k_accum, _ = rf.replace_dim(state.k_accum, in_dim=state.accum_axis, out_dim=hist_dim)
+            state.v_accum, _ = rf.replace_dim(state.v_accum, in_dim=state.accum_axis, out_dim=hist_dim)
+            state.accum_axis = hist_dim
+            return state
+
+        _, new_state = att(x, axis=single_step_dim, state=_state(capacity - 1))
+        assert new_state.accum_axis.dyn_size_ext.raw_tensor.tolist() == [capacity, capacity]
+        k_raw = new_state.k_accum.copy_transpose(
+            [batch, new_state.accum_axis, att.num_heads, att.key_dim_per_head]
+        ).raw_tensor
+        assert (k_raw[:, capacity - 1] != 0).any() and (k_raw[:, : capacity - 1] == 0).all()
+        try:
+            att(x, axis=single_step_dim, state=_state(capacity))
+        except (IndexError, RuntimeError) as exc:
+            print("expected error:", exc)
+        else:
+            raise AssertionError("write beyond the KV cache capacity did not fail")
 
 
 def test_causal_self_attention_static_traceable_bound():

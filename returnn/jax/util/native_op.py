@@ -482,6 +482,7 @@ def fast_baum_welch_packed(
     start_end_states: jax.Array,
     edge_offsets: jax.Array,
     max_seq_states: int,
+    max_seq_edges: Optional[int] = None,
 ) -> Tuple[jax.Array, jax.Array]:
     """
     :param am_scores: (total_time,dim), the seqs concatenated, in -log space
@@ -492,14 +493,23 @@ def fast_baum_welch_packed(
     :param start_end_states: (2,batch), (start,end) state idx
     :param edge_offsets: (batch+1,), ascending, seq b owns the edges [edge_offsets[b], edge_offsets[b+1])
     :param max_seq_states: the maximum state count of one seq, a host scalar, it sizes the op's shared memory
-    :return: (fwdbwd, obs_scores), (total_time,dim) and (time,batch), in -log space
+    :param max_seq_edges: the maximum edge count of one seq, a host scalar.
+        If given, this uses :class:`returnn.native_op.FastBaumWelchPackedGatherOp`,
+        which returns the posteriors instead of fwdbwd.
+    :return: (fwdbwd, obs_scores), (total_time,dim) and (time,batch), in -log space.
+        With ``max_seq_edges``: (posteriors, obs_scores), the posteriors not in -log space.
 
     Packed counterpart of :func:`fast_baum_welch`: seq b occupies
     ``[seq_starts[b], seq_starts[b] + len_b)``, and frames no seq covers are never read.
     Every seq owns a contiguous slice of the automaton, its states from its start to its end state
     and its edges from ``edge_offsets``, as the CTC automata of :func:`get_ctc_fsa_fast_bw` do.
     """
-    target = make_op(native_op.FastBaumWelchPackedOp)
+    attrs = {"max_seq_states": numpy.int32(max_seq_states)}
+    if max_seq_edges is not None:
+        target = make_op(native_op.FastBaumWelchPackedGatherOp)
+        attrs["max_seq_edges"] = numpy.int32(max_seq_edges)
+    else:
+        target = make_op(native_op.FastBaumWelchPackedOp)
     n_total, n_dim = am_scores.shape
     n_time, n_batch = seq_mask.shape
     del n_batch  # only the shapes below are needed
@@ -519,13 +529,22 @@ def fast_baum_welch_packed(
             seq_starts.astype(jnp.int32),
             edge_offsets.astype(jnp.int32),
         ),
-        {"max_seq_states": numpy.int32(max_seq_states)},
+        attrs,
     )
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(1, 8))
+@partial(jax.custom_vjp, nondiff_argnums=(1, 8, 9))
 def _fast_bw_loss_packed(
-    logits, logits_normalize, seq_starts, seq_mask, edges, weights, start_end_states, edge_offsets, max_seq_states
+    logits,
+    logits_normalize,
+    seq_starts,
+    seq_mask,
+    edges,
+    weights,
+    start_end_states,
+    edge_offsets,
+    max_seq_states,
+    max_seq_edges,
 ):
     """
     Full-sum (Baum-Welch) score on packed logits.
@@ -534,12 +553,30 @@ def _fast_bw_loss_packed(
     :return: loss per seq (batch,)
     """
     return _fast_bw_loss_packed_fwd(
-        logits, logits_normalize, seq_starts, seq_mask, edges, weights, start_end_states, edge_offsets, max_seq_states
+        logits,
+        logits_normalize,
+        seq_starts,
+        seq_mask,
+        edges,
+        weights,
+        start_end_states,
+        edge_offsets,
+        max_seq_states,
+        max_seq_edges,
     )[0]
 
 
 def _fast_bw_loss_packed_fwd(
-    logits, logits_normalize, seq_starts, seq_mask, edges, weights, start_end_states, edge_offsets, max_seq_states
+    logits,
+    logits_normalize,
+    seq_starts,
+    seq_mask,
+    edges,
+    weights,
+    start_end_states,
+    edge_offsets,
+    max_seq_states,
+    max_seq_edges,
 ):
     log_sm = jax.nn.log_softmax(logits, axis=-1) if logits_normalize else logits  # (total_time,dim)
     fwdbwd, obs_scores = fast_baum_welch_packed(
@@ -551,14 +588,15 @@ def _fast_bw_loss_packed_fwd(
         start_end_states=start_end_states,
         edge_offsets=edge_offsets,
         max_seq_states=max_seq_states,
+        max_seq_edges=max_seq_edges,
     )
     return obs_scores[0], (log_sm if logits_normalize else None, seq_starts, seq_mask, fwdbwd)
 
 
-def _fast_bw_loss_packed_bwd(logits_normalize, max_seq_states, res, grad_output):
+def _fast_bw_loss_packed_bwd(logits_normalize, max_seq_states, max_seq_edges, res, grad_output):
     del max_seq_states
     log_sm, seq_starts, seq_mask, fwdbwd = res
-    bw = jnp.exp(-fwdbwd)  # (total_time,dim), the soft alignment
+    bw = fwdbwd if max_seq_edges is not None else jnp.exp(-fwdbwd)  # (total_time,dim), the soft alignment
     grad_x = (jnp.exp(log_sm) - bw) if logits_normalize else -bw
     # Each packed frame belongs to the last seq starting at or before it,
     # which is what makes the ascending seq_starts contract necessary.
@@ -590,6 +628,7 @@ def ctc_loss_packed(
     logits_normalize: bool = True,
     blank_index: int = -1,
     edges_bound: Optional[int] = None,
+    gather_kernels: Optional[bool] = None,
 ) -> jax.Array:
     """
     :param logits: (total_time,dim), the seqs concatenated along time, unnormalized
@@ -602,6 +641,12 @@ def ctc_loss_packed(
     :param logits_normalize: apply log_softmax on logits
     :param blank_index: vocab index of blank
     :param edges_bound: packed FSA edge layout, see :func:`get_ctc_fsa_fast_bw`
+    :param gather_kernels: use :class:`returnn.native_op.FastBaumWelchPackedGatherOp`,
+        which is faster on the GPU and gives the same loss in every run.
+        By default the config option ``jax_ctc_packed_gather_kernels``,
+        which is on by default with behavior version 39.
+        Its automaton of one seq must fit into the shared memory of a CUDA block, about 1100 labels;
+        a wider targets buffer takes :class:`returnn.native_op.FastBaumWelchPackedOp`.
     :return: loss, (batch,)
 
     Packed variant of :func:`ctc_loss`: the (total,dim) buffer is used as-is, no padded intermediate.
@@ -625,6 +670,13 @@ def ctc_loss_packed(
     # every seq owns a contiguous slice of the automaton (see construct_kernel), the op runs one seq per block,
     # with (2*len+3) states at most (2*n_tgt_time+3)
     edge_offsets = _ctc_fsa_edge_offsets(targets_seq_lens, n_time=n_tgt_time, edges_bound=edges_bound)
+    max_seq_states = 2 * n_tgt_time + 3
+    max_seq_edges = 5 * n_tgt_time + 5
+    gather_op = native_op.FastBaumWelchPackedGatherOp
+    if gather_kernels is None:
+        gather_kernels = gather_op.enabled_by_config("jax_ctc_packed_gather_kernels")
+    if not gather_op.fits_shared_mem(max_seq_states=max_seq_states, max_seq_edges=max_seq_edges):
+        gather_kernels = False
     return _fast_bw_loss_packed(
         logits,
         logits_normalize,
@@ -634,5 +686,6 @@ def ctc_loss_packed(
         weights,
         start_end_states,
         edge_offsets,
-        2 * n_tgt_time + 3,
+        max_seq_states,
+        max_seq_edges if gather_kernels else None,
     )

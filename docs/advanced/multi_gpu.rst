@@ -89,7 +89,7 @@ before, every worker yielded all the data).
 As an efficient dataset for large scale training,
 see :class:`DistributeFilesDataset`.
 
-With ``"eval_on_all_ranks": True`` (default since behavior version 40),
+With ``"eval_on_all_ranks": True`` (default since behavior version 41),
 the evaluation is split over the ranks.
 Otherwise, every eval dataset is evaluated on rank 0 alone, while the other ranks wait.
 Every eval dataset which supports sharding (:func:`Dataset.supports_sharding`)

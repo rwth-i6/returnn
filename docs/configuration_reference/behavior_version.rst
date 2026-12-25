@@ -22,7 +22,7 @@ and not listing legacy/deprecated parameters.
 Version History
 ---------------
 
-Behavior version 41 (2026-10-07)
+Behavior version 42 (2026-10-07)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 On the PyTorch backend, RF causal attention without an attention mask tensor
@@ -41,7 +41,7 @@ to override in both directions.
 
 See PR `#1850 <https://github.com/rwth-i6/returnn/pull/1850>`__.
 
-Behavior version 40 (2026-10-07)
+Behavior version 41 (2026-10-07)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 With PyTorch distributed training (``torch_distributed``),
@@ -56,7 +56,7 @@ to override in both directions.
 
 See PR `#1855 <https://github.com/rwth-i6/returnn/pull/1855>`__.
 
-Behavior version 39 (2026-10-11)
+Behavior version 40 (2026-10-11)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 With ``weight_decay`` in the PyTorch backend optimizer,
@@ -73,6 +73,31 @@ The option ``weight_decay_modules_blacklist`` still sets the blacklist,
 and ``weight_decay_custom_include_check`` decides per param.
 
 See PR `#1923 <https://github.com/rwth-i6/returnn/pull/1923>`__.
+
+Behavior version 39 (2026-12-01)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Packed CTC loss (``ctc_loss_packed``, e.g. ``rf.ctc_loss`` on packed tensors), for PyTorch, TF and JAX:
+it uses the native op ``FastBaumWelchPackedGatherOp``,
+where a thread owns a state,
+and sums the scores of the edges into it, in a fixed order.
+The loss is the same up to numerics,
+it is bit-equal between runs,
+and the op is faster on the GPU.
+The automaton of one seq must fit into the shared memory of a CUDA block, about 1100 labels;
+a wider targets buffer takes ``FastBaumWelchPackedOp`` as before.
+
+Before, it always used ``FastBaumWelchPackedOp``,
+where a thread owns an edge,
+and adds its score into the state with a compare-and-swap loop,
+so the loss differed between two runs on the same input.
+
+There are also the global config options ``torch_ctc_packed_gather_kernels: bool``,
+``tf_ctc_packed_gather_kernels: bool`` and ``jax_ctc_packed_gather_kernels: bool``
+to override in both directions.
+
+See PR `#2089 <https://github.com/rwth-i6/returnn/pull/2089>`__ (PyTorch)
+and PR `#2091 <https://github.com/rwth-i6/returnn/pull/2091>`__ (TF, JAX).
 
 Behavior version 38 (2026-10-14)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

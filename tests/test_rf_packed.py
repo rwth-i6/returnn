@@ -782,6 +782,71 @@ def test_conv_packed_gap_junk_robust():
         _assert_equal_non_padded(out_p, out_ref, batch_dim, time_dim)
 
 
+def test_conv_packed_depthwise_same_no_gap():
+    """on CUDA a depthwise "same" conv masks its taps by the sequence of every frame: no gap, every layout kept"""
+    if not torch.cuda.is_available():
+        raise unittest.SkipTest("needs CUDA")
+    if torch.__version__ < (2, 4):
+        raise unittest.SkipTest("the Triton path needs torch >= 2.4")
+    try:
+        import triton  # noqa
+    except ImportError as exc:
+        raise unittest.SkipTest(f"triton not available ({exc})")
+    from unittest import mock
+
+    rf.select_backend_torch()
+    lens, cap = [29, 0, 3, 17], 32
+    batch_dim, feat_dim = Dim(4, name="batch"), Dim(6, name="feat")
+    seq_mask = (torch.arange(cap)[None, :] < torch.tensor(lens)[:, None]).cuda()
+    with rf.set_default_device_ctx("cuda"):
+        rf.set_random_seed(3)
+        conv = rf.Conv1d(feat_dim, feat_dim, filter_size=8, groups=feat_dim.dimension, padding="same")
+    for static, opts in [
+        (True, dict(total_bound=96)),  # the layout of the trainings: dense, bound buffer, lens on the device
+        (True, dict(gap=2, align=4, total_bound=128)),
+        (False, dict()),
+        (False, dict(gap=5)),
+    ]:
+        sizes = Tensor("time", dims=[batch_dim], dtype="int32", raw_tensor=torch.tensor(lens, dtype=torch.int32).cuda())
+        time_dim = Dim(sizes, capacity=cap)
+        x_raw = torch.randn(4, cap, 6, generator=torch.Generator().manual_seed(17)).cuda().requires_grad_(True)
+        x = Tensor("x", dims=[batch_dim, time_dim, feat_dim], dtype="float32", raw_tensor=x_raw)
+        leaves = [x_raw, conv.filter.raw_tensor, conv.bias.raw_tensor]
+        with rf.set_default_device_ctx("cuda"):
+            ref, _ = conv(x + 1.0, in_spatial_dim=time_dim)
+        ref_raw = ref.copy_transpose([batch_dim, time_dim, feat_dim]).raw_tensor
+        ref_grads = torch.autograd.grad(ref_raw[seq_mask].square().sum(), leaves)
+        # the second reference: torch conv1d on every sequence alone
+        seqs_torch = {
+            b: torch.nn.functional.conv1d(
+                (x_raw[b, :n] + 1.0).T[None], *leaves[1:], padding="same", groups=feat_dim.dimension
+            )[0].T
+            for b, n in enumerate(lens)
+            if n
+        }
+        torch_grads = torch.autograd.grad(sum(seq.square().sum() for seq in seqs_torch.values()), leaves)
+        with rf.set_default_device_ctx("cuda"), rf.set_static_traceable_ctx(static):
+            xp = packed.pack(x, **opts) + 1.0  # also puts junk into the frames outside the sequences
+            with mock.patch.object(packed, "regap", side_effect=AssertionError("re-layout")), mock.patch.object(
+                torch.nn.functional, "conv1d", side_effect=AssertionError("torch conv1d fallback")
+            ):
+                out_p, out_time = conv(xp, in_spatial_dim=time_dim)
+        out_raw = out_p.raw_tensor
+        assert out_time == time_dim and out_raw.same_packing(xp.raw_tensor), (static, opts)
+        _assert_equal_non_padded(out_p, ref, batch_dim, time_dim)
+        out_unpacked = packed.unpack(out_p).copy_transpose([batch_dim, time_dim, feat_dim]).raw_tensor
+        for b, seq in seqs_torch.items():
+            torch.testing.assert_close(out_unpacked[b, : lens[b]], seq, rtol=1e-5, atol=1e-5)
+        out_inner = out_raw.inner.copy_transpose([out_raw.packed_dim, feat_dim]).raw_tensor
+        frame_mask = packed._frame_mask(out_raw)
+        if frame_mask is not None:
+            assert not out_inner[~frame_mask.raw_tensor].any(), (static, opts)
+        grads = torch.autograd.grad(out_inner.square().sum(), leaves)
+        for g, g_ref, g_torch in zip(grads, ref_grads, torch_grads):
+            torch.testing.assert_close(g, g_ref, rtol=1e-4, atol=1e-5)
+            torch.testing.assert_close(g, g_torch, rtol=1e-4, atol=1e-5)
+
+
 def test_regap_bound_from_declared_total():
     # A static-traceable regap (the packed conv widening a too-small gap) derives its bound from the
     # total bound DECLARED at pack() time, plus the gap it adds.
@@ -847,6 +912,39 @@ def test_regap_gap_roundtrip_keeps_bound():
                 back = packed.regap(packed.regap(back, 0), 1)
             assert back.raw_tensor.packed_dim.dimension == 14
         _assert_equal_non_padded(back, x, batch_dim, time_dim)
+
+
+def test_static_traceable_requires_static_packed_dim():
+    rf.select_backend_torch()
+    batch_dim = Dim(2, name="batch")
+    time_dim = Dim(
+        Tensor("time", dims=[batch_dim], dtype="int32", raw_tensor=torch.tensor([3, 2], dtype=torch.int32)),
+        capacity=4,
+    )
+    feat_dim = Dim(3, name="feat")
+    x = Tensor("x", dims=[batch_dim, time_dim, feat_dim], dtype="float32")
+    x.raw_tensor = torch.arange(24, dtype=torch.float32).reshape(2, 4, 3)
+    layout_lens = Tensor("layout_lens", dims=[batch_dim], dtype="int32")
+    layout_lens.raw_tensor = torch.tensor([4, 3], dtype=torch.int32)
+    with rf.set_default_device_ctx("cpu"):
+        ref = x + x
+        xp = packed.pack(x, total_bound=8)
+        unbound = packed.regap(xp, 1, align=1, layout_lens=layout_lens)
+        assert unbound.raw_tensor.packed_dim.dimension is None
+        bound = packed.regap(xp, 1, align=1, layout_lens=layout_lens, total_bound=9)
+        assert bound.raw_tensor.packed_dim.dimension == 9
+        for a, b in [(unbound, xp), (xp, unbound)]:
+            _assert_equal_non_padded(a + b, ref, batch_dim, time_dim)
+        with rf.set_static_traceable_ctx():
+            for a, b in [(unbound, xp), (xp, unbound)]:
+                with pytest.raises(AssertionError, match="requires a static packed dim"):
+                    _ = a + b
+            with pytest.raises(AssertionError, match="requires total_bound with layout_lens"):
+                packed.regap(xp, 1, align=1, layout_lens=layout_lens)
+            for a, b in [(bound, xp), (xp, bound)]:
+                out = a + b
+                assert out.raw_tensor.packed_dim == a.raw_tensor.packed_dim
+                _assert_equal_non_padded(out, ref, batch_dim, time_dim)
 
 
 def test_flat_content_shared_out_dim_other_bound():
@@ -1850,6 +1948,62 @@ def test_sdpa_fallback_keeps_the_query_packing():
     assert out.raw_tensor.same_packing(xp.raw_tensor)
     # the residual sum as the layers write it, the attention output first
     _assert_equal_non_padded(out + xp, ref, batch_dim, time_dim)
+def test_sdpa_varlen_restores_layout_lens_static_traceable():
+    # The varlen attention densifies to gap 0 for the jagged offsets and restores the original layout afterwards,
+    # incl. per-seq layout lens (e.g. after a strided conv). Under static tracing, a regap to layout lens
+    # has no derivable size, so the restore must use the original buffer size.
+    # The real NJT SDPA runs; on CPU, only the MATH kernel takes nested tensors, and it refuses causal,
+    # so allow MATH in addition to the fused kernels and attend non-causally.
+    # MATH also needs the dense buffer without bound slack, so pack with the tight bound (5 + 3 frames).
+    if not hasattr(torch.nested, "nested_tensor_from_jagged"):
+        raise unittest.SkipTest("needs torch.nested.nested_tensor_from_jagged (torch too old)")
+    import functools
+    from unittest import mock
+    from torch.nn.attention import sdpa_kernel, SDPBackend
+
+    @functools.wraps(sdpa_kernel)  # torch._dynamo, imported lazily by NJT, reads sdpa_kernel.__wrapped__
+    def _sdpa_kernel_with_math(backends, *args, **kwargs):
+        return sdpa_kernel([*backends, SDPBackend.MATH], *args, **kwargs)
+
+    rf.select_backend_torch()
+    batch_dim = Dim(2, name="batch")
+    time_dim = Dim(
+        Tensor("time", dims=[batch_dim], dtype="int32", raw_tensor=torch.tensor([5, 3], dtype=torch.int32)),
+        capacity=8,
+    )
+    heads_dim = Dim(2, name="heads")
+    feat_dim = Dim(4, name="feat")
+    x = Tensor("x", dims=[batch_dim, time_dim, heads_dim, feat_dim], dtype="float32")
+    x.raw_tensor = torch.randn(2, 8, 2, 4, generator=torch.Generator().manual_seed(3))
+    layout_lens = Tensor("layout_lens", dims=[batch_dim], dtype="int32", raw_tensor=torch.tensor([6, 4]).int())
+    x_raw = x.raw_tensor.transpose(1, 2)  # [B, H, T, F]
+    key_mask = (torch.arange(8)[None, :] < time_dim.dyn_size_ext.raw_tensor[:, None])[:, None, None, :]
+    ref = Tensor("ref", dims=x.dims, dtype="float32")
+    ref.raw_tensor = torch.nn.functional.scaled_dot_product_attention(
+        x_raw, x_raw, x_raw, attn_mask=key_mask
+    ).transpose(1, 2)
+
+    packed.attention_path_counts.clear()
+    with mock.patch.object(packed, "_njt_sdpa_env_broken", False), mock.patch(
+        "torch.nn.attention.sdpa_kernel", _sdpa_kernel_with_math
+    ), rf.set_default_device_ctx("cpu"), rf.set_static_traceable_ctx():
+        xp = packed.regap(packed.pack(x, total_bound=8), 1, layout_lens=layout_lens, total_bound=12)
+        out = packed._torch_sdpa_varlen_attention(
+            xp,
+            xp,
+            xp,
+            qk_feat_dim=feat_dim,
+            v_feat_dim=feat_dim,
+            kv_spatial_dim=time_dim,
+            is_causal=False,
+            scale=None,
+        )
+    assert out is not None, "varlen attention not applicable"
+    assert packed.attention_path_counts.get("njt_eager") == 1
+    raw = out.raw_tensor
+    assert raw.layout_lens is layout_lens and (raw.gap, raw.align) == (1, 1)
+    assert raw.packed_dim.dimension == 12  # the original buffer
+    _assert_equal_non_padded(out, ref, batch_dim, time_dim)
 
 
 def test_rel_pos_self_attention_dropout_train_packed():
@@ -2452,6 +2606,154 @@ def test_key_range_att_triton_kernel_grad():
         graph.replay()
         replays.append(out.clone())
     assert not torch.equal(replays[0], replays[1])
+
+def test_rel_pos_att_triton_kernel_grad_low_precision():
+    # bfloat16 and float16 grads of all inputs against the float32 kernel,
+    # and the float32 kernel against a dense reference,
+    # for seqs within one key block and over several, with and without the fused position term.
+    m = _import_rel_pos_att_triton(min_free_bytes=2**30)
+    dev = "cuda"
+
+    def _kernel_grads(fused, dtype, inputs, d_out, starts, lens):
+        leaves = [t.to(dev, dtype).requires_grad_(True) for t in inputs]
+        func = m.rel_pos_att_varlen_fused_bd if fused else m.rel_pos_att_varlen
+        out = func(*leaves, starts, lens, int(lens.max()), dropout_p=0.0, seed=999)
+        assert out.dtype == dtype
+        out.float().backward(d_out)
+        return [t.grad.float() for t in leaves]
+
+    def _dense_grads(fused, inputs, d_out, starts, lens):
+        leaves = [t.to(dev, torch.float64).requires_grad_(True) for t in inputs]
+        q, k, v = leaves[:3]
+        n_heads, d = q.shape[1:]
+        bd = torch.einsum("thd,rhd->thr", *leaves[3:]) * d**-0.5 if fused else leaves[3]
+        max_len = int(lens.max())
+        loss = 0.0
+        for s0, ln in zip(starts.tolist(), lens.tolist()):
+            rows = slice(s0, s0 + ln)
+            idx = (max_len - 1) + torch.arange(ln, device=dev)[None, :] - torch.arange(ln, device=dev)[:, None]
+            s = torch.einsum("ihd,jhd->hij", q[rows], k[rows]) * d**-0.5
+            s = s + bd[rows].permute(1, 0, 2).gather(2, idx.expand(n_heads, -1, -1))
+            out = torch.einsum("hij,jhd->ihd", torch.softmax(s, dim=-1), v[rows])
+            loss = loss + (out * d_out[rows]).sum()
+        loss.backward()
+        return [t.grad.float() for t in leaves]
+
+    def _assert_close(grads, ref_grads, max_rel_diff, info):
+        for i, (grad, ref_grad) in enumerate(zip(grads, ref_grads)):
+            rel_diff = float((grad - ref_grad).norm() / ref_grad.norm())
+            assert rel_diff < max_rel_diff, f"{info}, input {i}: rel diff {rel_diff}, norm {float(grad.norm())}"
+
+    gen = torch.Generator().manual_seed(23)
+    cases = [
+        (dims, lens_, fused)
+        for dims in [(2, 32), (3, 64), (2, 128)]
+        for lens_ in [(24, 20), (150, 71)]
+        for fused in [False, True]
+    ]
+    for (n_heads, d), lens_, fused in cases:
+        total, max_len = sum(lens_), max(lens_)
+        starts = torch.tensor([0, lens_[0]], dtype=torch.int32, device=dev)
+        lens = torch.tensor(lens_, dtype=torch.int32, device=dev)
+        pos_shape = (2 * max_len - 1, n_heads, d) if fused else (total, n_heads, 2 * max_len - 1)
+        shapes = [(total, n_heads, d)] * (4 if fused else 3) + [pos_shape]
+        d_out = torch.randn(total, n_heads, d, generator=gen).to(dev)
+        # bfloat16 values are exact in all three dtypes, so every kernel gets the same inputs
+        inputs = [torch.randn(shape, generator=gen).to(torch.bfloat16).float() for shape in shapes]
+        info = f"heads {n_heads}, dim {d}, lens {lens_}, fused {fused}"
+        grads_f32 = _kernel_grads(fused, torch.float32, inputs, d_out, starts, lens)
+        _assert_close(grads_f32, _dense_grads(fused, inputs, d_out, starts, lens), 1e-3, f"{info}, float32")
+        for dtype in (torch.bfloat16, torch.float16):
+            _assert_close(_kernel_grads(fused, dtype, inputs, d_out, starts, lens), grads_f32, 3e-2, f"{info}, {dtype}")
+
+
+def test_rel_pos_att_triton_kernel_large_time_offset():
+    # bd (total, H, R) contiguous, as the callers pass it,
+    # with the element offsets of the last seq beyond 2^31 (row * stride_bt), fwd and all bwd kernels.
+    m = _import_rel_pos_att_triton(min_free_bytes=16 * 2**30)
+    dev = "cuda"
+    n_heads, d, max_len = 2, 64, 2**14
+    r = 2 * max_len - 1
+    big_start = -(-(2**31) // (n_heads * r))
+    starts = torch.tensor([0, big_start], dtype=torch.int32, device=dev)
+    lens = torch.tensor([3, 2], dtype=torch.int32, device=dev)
+    total = big_start + 2
+    gen = torch.Generator(device=dev).manual_seed(17)
+    q, k, v, d_out = [torch.randn(total, n_heads, d, generator=gen, device=dev, dtype=torch.bfloat16) for _ in range(4)]
+    bd = torch.empty(total, n_heads, r, device=dev, dtype=torch.bfloat16)
+    for s0, ln in zip(starts.tolist(), lens.tolist()):
+        bd[s0 : s0 + ln] = torch.randn(ln, n_heads, r, generator=gen, device=dev, dtype=torch.bfloat16) * 0.5
+    for dropout_p, seed in [(0.0, 0), (0.1, 999)]:
+        out, lse = m.rel_pos_att_fwd(q, k, v, bd, starts, lens, max_len, dropout_p=dropout_p, seed=seed)
+        dq, dk, dv, dbd = m.rel_pos_att_bwd(
+            q, k, v, bd, starts, lens, max_len, out, lse, d_out, dropout_p=dropout_p, seed=seed
+        )
+        _check_rel_pos_att_triton_vs_ref(
+            m, (q, k, v, bd, d_out), (out, lse, dq, dk, dv, dbd), starts, lens, max_len, dropout_p, seed
+        )
+        del out, lse, dq, dk, dv, dbd
+
+
+def test_rel_pos_att_triton_kernel_large_head_offset():
+    # bd with a head stride of 2^30, so h * stride_bh reaches 2^31 at the third head (fwd kernel).
+    # Fwd only: the bwd addresses d_bd (allocated dense) with the strides of bd, so it needs a dense bd.
+    m = _import_rel_pos_att_triton(min_free_bytes=6 * 2**30)
+    dev = "cuda"
+    n_heads, d, max_len = 3, 64, 2
+    r = 2 * max_len - 1
+    starts = torch.tensor([1], dtype=torch.int32, device=dev)
+    lens = torch.tensor([2], dtype=torch.int32, device=dev)
+    total = 3
+    gen = torch.Generator(device=dev).manual_seed(19)
+    q, k, v = [torch.randn(total, n_heads, d, generator=gen, device=dev, dtype=torch.bfloat16) for _ in range(3)]
+    bd = torch.empty_strided((total, n_heads, r), (r, 2**30, 1), device=dev, dtype=torch.bfloat16)
+    bd[1:] = torch.randn(2, n_heads, r, generator=gen, device=dev, dtype=torch.bfloat16) * 0.5
+    for dropout_p, seed in [(0.0, 0), (0.1, 999)]:
+        out, lse = m.rel_pos_att_fwd(q, k, v, bd, starts, lens, max_len, dropout_p=dropout_p, seed=seed)
+        _check_rel_pos_att_triton_vs_ref(m, (q, k, v, bd), (out, lse), starts, lens, max_len, dropout_p, seed)
+
+
+def _import_rel_pos_att_triton(*, min_free_bytes: int):
+    rf.select_backend_torch()
+    if not torch.cuda.is_available():
+        raise unittest.SkipTest("needs CUDA")
+    if torch.cuda.mem_get_info()[0] < min_free_bytes:
+        raise unittest.SkipTest(f"needs {min_free_bytes / 2**30:.0f} GiB free GPU memory")
+    try:
+        from returnn.torch.util import rel_pos_att_triton
+    except ImportError as exc:
+        raise unittest.SkipTest(f"triton not available ({exc})")
+    return rel_pos_att_triton
+
+
+def _check_rel_pos_att_triton_vs_ref(m, inputs, results, starts, lens, max_len, dropout_p, seed):
+    # kernel results on the valid rows vs autograd through a float32 eager reference;
+    # inputs (q, k, v, bd[, d_out]), results (out, lse[, dq, dk, dv, dbd]), the bwd is checked when d_out is given
+    q, k, v, bd = inputs[:4]
+    total, n_heads, _ = q.shape
+    r = bd.shape[-1]
+    keep = None
+    if dropout_p:
+        keep = m.dump_mask(total, n_heads, max_len, r, dropout_p=dropout_p, seed=seed, device=q.device)
+    for s0, ln in zip(starts.tolist(), lens.tolist()):
+        rows = slice(s0, s0 + ln)
+        q_, k_, v_, bd_ = [t[rows].float().requires_grad_(True) for t in (q, k, v, bd)]
+        idx = (max_len - 1) + torch.arange(ln, device=q.device)[None, :] - torch.arange(ln, device=q.device)[:, None]
+        s = torch.einsum("ihd,jhd->hij", q_, k_) / q.shape[-1] ** 0.5
+        s = s + bd_.permute(1, 0, 2).gather(2, idx.expand(n_heads, -1, -1))
+        w = torch.softmax(s, dim=-1)
+        if keep is not None:
+            w = w * keep[rows, :, :ln].permute(1, 0, 2).float() / (1.0 - dropout_p)
+        out_ref = torch.einsum("hij,jhd->ihd", w, v_)
+        expected = [out_ref, torch.logsumexp(s, dim=-1).T]
+        if len(inputs) > 4:
+            out_ref.backward(inputs[4][rows].float())
+            expected += [q_.grad, k_.grad, v_.grad, bd_.grad]
+        assert len(expected) == len(results)
+        for res, ref in zip(results, expected):
+            numpy.testing.assert_allclose(
+                res[rows].float().cpu().numpy(), ref.detach().cpu().numpy(), rtol=2e-2, atol=2e-2
+            )
 
 
 def test_cast_packed():
@@ -4408,6 +4710,45 @@ def test_batch_norm_packed_gapped_unpacked_dim_of_the_seq_lens():
         xp = packed.pack(x, dims=[time_dim], gap=gap, total_bound=total_bound)
         assert batch_dim in xp.raw_tensor.inner.dims
         assert packed._batch_norm_gapped(xp, {"in_dim": feat_dim}) is None, (gap, total_bound)
+
+
+def test_batch_norm_packed_dense_relayout_fallback_keeps_the_packing():
+    """the dense re-layout fallback restores the input packing, incl. layout lens and a bound buffer"""
+    rf.select_backend_torch()
+    batch_dim = Dim(2, name="batch")
+    time_dim = Dim(Tensor("time", dims=[batch_dim], dtype="int32", raw_tensor=torch.tensor([5, 3], dtype=torch.int32)))
+    extra_static_dim = Dim(3, name="extra_static")
+    # no static size: _batch_norm_gapped does not apply, the dense re-layout fallback runs
+    extra_dim = Dim(Tensor("extra", dims=[], dtype="int32", raw_tensor=torch.tensor(3, dtype=torch.int32)))
+    feat_dim = Dim(4, name="feat")
+    x = Tensor("x", dims=[batch_dim, time_dim, extra_static_dim, feat_dim], dtype="float32")
+    x.raw_tensor = torch.randn(2, 5, 3, 4, generator=torch.Generator().manual_seed(8))
+    layout_lens = Tensor("layout_lens", dims=[batch_dim], dtype="int32", raw_tensor=torch.tensor([6, 4]).int())
+
+    def _with_extra_dim(xp):
+        xp, _ = rf.replace_dim(xp, in_dim=extra_static_dim, out_dim=extra_dim)
+        return xp
+
+    packings = {
+        "gap": lambda: packed.pack(x, gap=1),
+        "gap, bound": lambda: packed.pack(x, gap=1, total_bound=16),
+        "layout lens, bound": lambda: packed.regap(
+            packed.pack(x, total_bound=16), 1, layout_lens=layout_lens, total_bound=16
+        ),
+        "layout lens": lambda: packed.regap(packed.pack(x), 1, layout_lens=layout_lens),
+    }
+    packed.set_allowed_fallbacks(["batch_norm"])
+    try:
+        with rf.set_default_device_ctx("cpu"), rf.get_run_ctx().train_flag_ctx(True):
+            ref = packed.unpack(rf.BatchNorm(feat_dim, use_mask=False)(_with_extra_dim(packed.pack(x))))
+            for name, make in packings.items():
+                xp = _with_extra_dim(make())
+                assert packed._batch_norm_gapped(xp, {"in_dim": feat_dim}) is None, name
+                out = rf.BatchNorm(feat_dim, use_mask=False)(xp)
+                assert out.raw_tensor.same_packing(xp.raw_tensor), name
+                _assert_equal_non_padded(out, ref, batch_dim, time_dim)
+    finally:
+        packed.set_allowed_fallbacks(None)
 
 
 def test_num_elements_of_shape_source():
