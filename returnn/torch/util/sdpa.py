@@ -420,7 +420,9 @@ def scaled_dot_product_attention(
         if out is not None:
             return out
 
-    # General fused path: torch.nn.functional.scaled_dot_product_attention.
+    # General fused path: torch.nn.functional.scaled_dot_product_attention (PyTorch >= 2.0).
+    if not hasattr(F, "scaled_dot_product_attention"):
+        return None
     # Layout: [*batch_dims, T, D] (expanded to matching batch dims so SDPA backends accept them).
     q_raw = query.copy_compatible_to_dims_raw(batch_dims + [query_spatial_dim, qk_feat_dim])
     k_raw = key.copy_compatible_to_dims_raw(batch_dims + [kv_spatial_dim, qk_feat_dim])
